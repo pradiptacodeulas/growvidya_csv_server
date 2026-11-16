@@ -25,7 +25,7 @@ class TeacherCsvModel {
    * Excludes `branch_id` if the organization has a single branch; includes it if the organization has multiple branches.
    */
   static async getDynamicHeaders(schoolIdOrReq = null) {
-    const hasMultipleBranches = await organizationHasMultipleBranches(schoolIdOrReq);
+    await organizationHasMultipleBranches(schoolIdOrReq);
 
     const excludedTeacherCols = new Set([
       'id',
@@ -45,10 +45,6 @@ class TeacherCsvModel {
       'otp',
       'otp_expires_at',
     ]);
-
-    if (!hasMultipleBranches) {
-      excludedTeacherCols.add('branch_id');
-    }
 
     const excludedRelatedCols = new Set([
       'id',
@@ -155,8 +151,12 @@ class TeacherCsvModel {
    * Retrieve failed teacher records batch by batchId or latest for schoolId.
    */
   static getFailedBatch(batchId = null, schoolId = null) {
-    if (batchId && failedTeacherBatchesById.has(batchId)) {
-      return failedTeacherBatchesById.get(batchId);
+    if (batchId) {
+      const batch = failedTeacherBatchesById.get(batchId) || null;
+      if (batch && schoolId && batch.schoolId !== Number(schoolId)) {
+        return null;
+      }
+      return batch;
     }
     if (schoolId && latestFailedTeacherBatchBySchool.has(Number(schoolId))) {
       return latestFailedTeacherBatchBySchool.get(Number(schoolId));
@@ -272,84 +272,70 @@ class TeacherCsvModel {
    *   - Never assigns a random or default branch if missing or invalid.
    */
   static async resolveBranchId(schoolId, branchValue = null, connection = pool) {
-    const hasMultipleBranches = await organizationHasMultipleBranches(schoolId, connection);
     const cleanBranch =
       branchValue !== null && branchValue !== undefined ? String(branchValue).trim() : '';
 
-    if (hasMultipleBranches && !cleanBranch) {
+    if (!cleanBranch) {
       throw new Error('Branch name (branch_name) is required.');
     }
 
-    if (cleanBranch) {
-      const lowerBranch = cleanBranch.toLowerCase();
-      const isNumeric = /^\d+$/.test(cleanBranch);
+    const lowerBranch = cleanBranch.toLowerCase();
+    const isNumeric = /^\d+$/.test(cleanBranch);
 
-      const [bRows] = await connection.query(
-        `SELECT id FROM branch_master
-         WHERE school_id = ? AND status != 4
-           AND (
-             ${isNumeric ? 'id = ? OR ' : ''}
-             LOWER(TRIM(branch_name)) = ?
-             OR LOWER(TRIM(REPLACE(branch_name, '(Main Campus)', ''))) = ?
-             OR LOWER(TRIM(branch_code)) = ?
-           )
-         LIMIT 1`,
-        isNumeric
-          ? [schoolId, Number(cleanBranch), lowerBranch, lowerBranch, lowerBranch]
-          : [schoolId, lowerBranch, lowerBranch, lowerBranch]
-      );
-
-      if (bRows.length === 0) {
-        throw new Error(`Branch "${cleanBranch}" does not exist for this school.`);
-      }
-
-      return Number(bRows[0].id);
-    }
-
-    const [rows] = await connection.query(
-      'SELECT id FROM branch_master WHERE school_id = ? AND status != 4 ORDER BY is_main_branch DESC, id ASC LIMIT 1',
-      [schoolId]
+    const [bRows] = await connection.query(
+      `SELECT id FROM branch_master
+       WHERE school_id = ? AND status != 4
+         AND (
+           ${isNumeric ? 'id = ? OR ' : ''}
+           LOWER(TRIM(branch_name)) = ?
+           OR LOWER(TRIM(branch_code)) = ?
+         )
+       LIMIT 1`,
+      isNumeric
+        ? [schoolId, Number(cleanBranch), lowerBranch, lowerBranch]
+        : [schoolId, lowerBranch, lowerBranch]
     );
-    if (rows.length === 0) {
-      throw new Error('No active branch found for this school.');
+
+    if (bRows.length === 0) {
+      throw new Error(`Branch "${cleanBranch}" does not exist for this school.`);
     }
-    return Number(rows[0].id);
+
+    return Number(bRows[0].id);
   }
 
   /**
-   * Resolve academic year ID from academic_year_master by value/ID, or active current academic year if not provided.
+   * Resolve academic year ID from academic_year_master by value/ID.
    */
   static async resolveAcademicYearId(connection, schoolId, branchId, academicYearVal) {
-    if (academicYearVal !== undefined && academicYearVal !== null && String(academicYearVal).trim() !== '') {
-      const trimmed = String(academicYearVal).trim();
-      const lowerTrimmed = trimmed.toLowerCase();
-      const noSpaceLower = lowerTrimmed.replace(/\s+/g, '');
-      const isNumeric = /^\d+$/.test(trimmed);
-
-      const [matchedRows] = await connection.query(
-        `SELECT id FROM academic_year_master
-         WHERE school_id = ? AND status = 1
-           AND (
-             LOWER(TRIM(academic_year)) = ?
-             OR REPLACE(LOWER(TRIM(academic_year)), ' ', '') = ?
-             ${isNumeric ? 'OR id = ?' : ''}
-           )
-         ORDER BY CASE WHEN branch_id = ? THEN 0 WHEN branch_id IS NULL THEN 1 ELSE 2 END, is_current DESC, id DESC
-         LIMIT 1`,
-        isNumeric
-          ? [schoolId, lowerTrimmed, noSpaceLower, Number(trimmed), branchId]
-          : [schoolId, lowerTrimmed, noSpaceLower, branchId]
-      );
-      if (matchedRows.length > 0) {
-        return Number(matchedRows[0].id);
-      }
+    if (academicYearVal === undefined || academicYearVal === null || String(academicYearVal).trim() === '') {
+      throw new Error('Academic year (academic_year) is required.');
     }
 
-    const [rows] = await connection.query(
-      'SELECT id FROM academic_year_master WHERE school_id = ? AND status = 1 AND (branch_id = ? OR branch_id IS NULL) ORDER BY is_current DESC, id DESC LIMIT 1',
-      [schoolId, branchId]
+    const trimmed = String(academicYearVal).trim();
+    const lowerTrimmed = trimmed.toLowerCase();
+    const noSpaceLower = lowerTrimmed.replace(/\s+/g, '');
+    const isNumeric = /^\d+$/.test(trimmed);
+
+    const [matchedRows] = await connection.query(
+      `SELECT id FROM academic_year_master
+       WHERE school_id = ? AND status = 1
+         AND (branch_id = ? OR branch_id IS NULL)
+         AND (
+           LOWER(TRIM(academic_year)) = ?
+           OR REPLACE(LOWER(TRIM(academic_year)), ' ', '') = ?
+           ${isNumeric ? 'OR id = ?' : ''}
+         )
+       LIMIT 1`,
+      isNumeric
+        ? [schoolId, branchId, lowerTrimmed, noSpaceLower, Number(trimmed)]
+        : [schoolId, branchId, lowerTrimmed, noSpaceLower]
     );
-    return rows.length > 0 ? Number(rows[0].id) : null;
+
+    if (matchedRows.length === 0) {
+      throw new Error(`Academic year "${trimmed}" does not exist for this school.`);
+    }
+
+    return Number(matchedRows[0].id);
   }
 
   /**
@@ -370,33 +356,28 @@ class TeacherCsvModel {
     const lowerTrimmed = trimmed.toLowerCase();
     const isNumeric = /^\d+$/.test(trimmed);
 
-    try {
-      let sql = `SELECT \`${idColumn}\` AS id FROM \`${table}\` WHERE (${
-        isNumeric ? `\`${idColumn}\` = ? OR ` : ''
-      }LOWER(TRIM(\`${nameColumn}\`)) = ?)`;
-      const params = isNumeric ? [Number(trimmed), lowerTrimmed] : [lowerTrimmed];
-      if (schoolId !== null) {
-        sql += ` AND (school_id = ? OR school_id IS NULL)`;
-        params.push(schoolId);
-      }
-      const orderClauses = [];
-      if (branchId !== null && branchId !== undefined) {
-        orderClauses.push(`CASE WHEN branch_id = ? THEN 0 WHEN branch_id IS NULL THEN 1 ELSE 2 END`);
-        params.push(branchId);
-      }
-      if (extraFilter && extraFilter.column && extraFilter.value !== null && extraFilter.value !== undefined) {
-        orderClauses.push(`CASE WHEN \`${extraFilter.column}\` = ? THEN 0 ELSE 1 END`);
-        params.push(extraFilter.value);
-      }
-      if (orderClauses.length > 0) {
-        sql += ` ORDER BY ${orderClauses.join(', ')}`;
-      }
-      sql += ` LIMIT 1`;
-      const [rows] = await connection.query(sql, params);
-      return rows && rows.length > 0 ? Number(rows[0].id) : null;
-    } catch (_) {
-      return null;
+    let sql = `SELECT \`${idColumn}\` AS id FROM \`${table}\` WHERE (${
+      isNumeric ? `\`${idColumn}\` = ? OR ` : ''
+    }LOWER(TRIM(\`${nameColumn}\`)) = ?)`;
+    const params = isNumeric ? [Number(trimmed), lowerTrimmed] : [lowerTrimmed];
+    if (schoolId !== null) {
+      sql += ` AND school_id = ?`;
+      params.push(schoolId);
     }
+    if (branchId !== null && branchId !== undefined) {
+      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      params.push(branchId);
+    }
+    if (extraFilter && extraFilter.column && extraFilter.value !== null && extraFilter.value !== undefined) {
+      sql += ` AND \`${extraFilter.column}\` = ?`;
+      params.push(extraFilter.value);
+    }
+    sql += ` LIMIT 1`;
+    const [rows] = await connection.query(sql, params);
+    if (!rows || rows.length === 0) {
+      throw new Error(`Invalid ${nameColumn}: "${trimmed}" does not exist.`);
+    }
+    return Number(rows[0].id);
   }
 
   /**
@@ -455,7 +436,7 @@ class TeacherCsvModel {
    * - teacher_hostel
    * - teacher_social_link
    */
-  static async insertSingleTeacher(connection, schoolId, defaultBranchId, row) {
+  static async insertSingleTeacher(connection, schoolId, row) {
     await connection.beginTransaction();
 
     try {
@@ -525,14 +506,18 @@ class TeacherCsvModel {
         }
       }
 
-      const rawPassword = row.password || trimmedPhone || null;
-      const hashedPassword = rawPassword ? await bcrypt.hash(String(rawPassword), 10) : null;
+      if (!row.password || !String(row.password).trim()) {
+        throw new Error('Password (password) is required.');
+      }
+      const hashedPassword = await bcrypt.hash(String(row.password).trim(), 10);
 
       const teacherStatus = 1;
       const takeAttendance = 2;
 
-      const teacherCode =
-        row.teacher_id || `TCH${Math.floor(100000 + Math.random() * 900000)}`;
+      if (!row.teacher_id || !String(row.teacher_id).trim()) {
+        throw new Error('Teacher ID (teacher_id) is required.');
+      }
+      const teacherCode = String(row.teacher_id).trim();
 
       // 1. Insert into teacher_master
       const [teacherResult] = await connection.query(
@@ -699,7 +684,7 @@ class TeacherCsvModel {
             branchId,
             newTeacherId,
             academicYearId,
-            bank.account_name || `${row.first_name || ''} ${row.last_name || ''}`.trim(),
+            bank.account_name || '',
             bank.account_number || '',
             bank.bank_name || '',
             bank.ifsc_code || '',
@@ -712,7 +697,7 @@ class TeacherCsvModel {
             `INSERT INTO beneficiary_master (
               school_id, branch_id, user_type, employee_id, basic_salary, status
             ) VALUES (?, ?, 2, ?, ?, 1)`,
-            [schoolId, branchId, newTeacherId, Number(payroll.basic_salary || 0)]
+            [schoolId, branchId, newTeacherId, payroll.basic_salary]
           );
         }
       }
@@ -729,34 +714,15 @@ class TeacherCsvModel {
           'id',
           branchId
         );
-        const vehicleId =
-          (await this.resolveMasterValue(
-            connection,
-            'trans_vehicle_master',
-            'vehicle_number',
-            transport.vehicle_number,
-            schoolId,
-            'id',
-            branchId
-          )) ||
-          (await this.resolveMasterValue(
-            connection,
-            'bus_master',
-            'number_plate',
-            transport.vehicle_number,
-            schoolId,
-            'id',
-            branchId
-          )) ||
-          (await this.resolveMasterValue(
-            connection,
-            'bus_master',
-            'name',
-            transport.vehicle_number,
-            schoolId,
-            'id',
-            branchId
-          ));
+        const vehicleId = await this.resolveMasterValue(
+          connection,
+          'bus_master',
+          'number_plate',
+          transport.vehicle_number,
+          schoolId,
+          'id',
+          branchId
+        );
 
         await connection.query(
           `INSERT INTO teacher_transport (
@@ -768,7 +734,7 @@ class TeacherCsvModel {
             newTeacherId,
             academicYearId,
             routeId || null,
-            vehicleId || 0,
+            vehicleId || null,
             transport.pickup_point || '',
             transport.drop_point || '',
           ]
@@ -846,7 +812,7 @@ class TeacherCsvModel {
    * Validates each record before inserting, saves valid records even if others fail,
    * and prevents duplicate insertions when failed records are corrected and re-uploaded.
    */
-  static async processTeachersInBatches(schoolId, defaultBranchId, rows, customBatchSize = null) {
+  static async processTeachersInBatches(schoolId, rows, customBatchSize = null) {
     const parsedBatchSize = parseInt(customBatchSize || process.env.CSV_BATCH_SIZE, 10);
     const batchSize = parsedBatchSize > 0 ? parsedBatchSize : Math.max(1, Math.ceil(rows.length / 10));
 
@@ -887,6 +853,12 @@ class TeacherCsvModel {
             reasons.push(branchErr.message);
           }
 
+          if (!row.teacher_id) {
+            reasons.push('Teacher ID (teacher_id) is required.');
+          }
+          if (!row.academic_year) {
+            reasons.push('Academic year (academic_year) is required.');
+          }
           if (!row.first_name) {
             reasons.push('First name (first_name) is required.');
           }
@@ -895,6 +867,9 @@ class TeacherCsvModel {
           }
           if (!row.primary_contact_number) {
             reasons.push('Primary contact number (primary_contact_number) is required.');
+          }
+          if (!row.password) {
+            reasons.push('Password (password) is required.');
           }
 
           const lowerTeacherId = row.teacher_id ? String(row.teacher_id).trim().toLowerCase() : '';
@@ -945,7 +920,6 @@ class TeacherCsvModel {
             const newId = await this.insertSingleTeacher(
               connection,
               schoolId,
-              defaultBranchId,
               row
             );
             insertedIds.push(newId);

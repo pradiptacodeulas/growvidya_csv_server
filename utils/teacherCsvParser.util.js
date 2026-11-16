@@ -123,7 +123,7 @@ function parseTeacherCsvBuffer(buffer) {
       continue;
     }
 
-    const samePermanentFlag = toFlag(raw.same_permanent) ?? 1;
+    const samePermanentFlag = toFlag(raw.same_permanent);
 
     mappedRows.push({
       _rowNumber: i + 1,

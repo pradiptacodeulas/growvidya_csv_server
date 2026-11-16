@@ -75,12 +75,15 @@ async function authMiddleware(req, res, next) {
       return ApiResponse.error(res, 'School context required in authentication token.', null, 401);
     }
 
-    // Verify school is active in database
+    // Verify school exists and is active in database
     const [schoolRows] = await pool.query(
-      'SELECT status FROM school_master WHERE id = ? LIMIT 1',
+      'SELECT status FROM school_master WHERE id = ? AND status != 4 LIMIT 1',
       [req.user.schoolId]
     );
-    if (schoolRows.length > 0 && Number(schoolRows[0].status) !== 1) {
+    if (schoolRows.length === 0) {
+      return ApiResponse.error(res, 'School account not found.', null, 404);
+    }
+    if (Number(schoolRows[0].status) !== 1) {
       return ApiResponse.error(
         res,
         'Your school account is inactive. Access is disabled until reactivated.',
@@ -91,7 +94,7 @@ async function authMiddleware(req, res, next) {
 
     return next();
   } catch (error) {
-    return ApiResponse.error(res, 'Authentication failed.', null, 401);
+    return next(error);
   }
 }
 

@@ -13,7 +13,7 @@ class StudentCsvModel {
    * Excludes `branch_id` if the organization has a single branch; includes it if the organization has multiple branches.
    */
   static async getDynamicTemplateHeaders(schoolIdOrReq = null) {
-    const hasMultipleBranches = await organizationHasMultipleBranches(schoolIdOrReq);
+    await organizationHasMultipleBranches(schoolIdOrReq);
 
     const excludedColumns = new Set([
       'id',
@@ -33,10 +33,6 @@ class StudentCsvModel {
       'otp',
       'otp_expires_at',
     ]);
-
-    if (!hasMultipleBranches) {
-      excludedColumns.add('branch_id');
-    }
 
     const [studentCols] = await pool.query('SHOW COLUMNS FROM student_master');
     const [parentCols] = await pool.query('SHOW COLUMNS FROM parent_master');
@@ -149,8 +145,12 @@ class StudentCsvModel {
    * Retrieve failed records batch by batchId or latest for schoolId.
    */
   static getFailedBatch(batchId = null, schoolId = null) {
-    if (batchId && failedBatchesById.has(batchId)) {
-      return failedBatchesById.get(batchId);
+    if (batchId) {
+      const batch = failedBatchesById.get(batchId) || null;
+      if (batch && schoolId && batch.schoolId !== Number(schoolId)) {
+        return null;
+      }
+      return batch;
     }
     if (schoolId && latestFailedBatchBySchool.has(Number(schoolId))) {
       return latestFailedBatchBySchool.get(Number(schoolId));
@@ -266,48 +266,35 @@ class StudentCsvModel {
    *   - Never assigns a random or default branch if missing or invalid.
    */
   static async resolveBranchId(schoolId, branchValue = null, connection = pool) {
-    const hasMultipleBranches = await organizationHasMultipleBranches(schoolId, connection);
     const cleanBranch =
       branchValue !== null && branchValue !== undefined ? String(branchValue).trim() : '';
 
-    if (hasMultipleBranches && !cleanBranch) {
+    if (!cleanBranch) {
       throw new Error('Branch name (branch_name) is required.');
     }
 
-    if (cleanBranch) {
-      const lowerBranch = cleanBranch.toLowerCase();
-      const isNumeric = /^\d+$/.test(cleanBranch);
+    const lowerBranch = cleanBranch.toLowerCase();
+    const isNumeric = /^\d+$/.test(cleanBranch);
 
-      const [bRows] = await connection.query(
-        `SELECT id FROM branch_master
-         WHERE school_id = ? AND status != 4
-           AND (
-             ${isNumeric ? 'id = ? OR ' : ''}
-             LOWER(TRIM(branch_name)) = ?
-             OR LOWER(TRIM(REPLACE(branch_name, '(Main Campus)', ''))) = ?
-             OR LOWER(TRIM(branch_code)) = ?
-           )
-         LIMIT 1`,
-        isNumeric
-          ? [schoolId, Number(cleanBranch), lowerBranch, lowerBranch, lowerBranch]
-          : [schoolId, lowerBranch, lowerBranch, lowerBranch]
-      );
-
-      if (bRows.length === 0) {
-        throw new Error(`Branch "${cleanBranch}" does not exist for this school.`);
-      }
-
-      return Number(bRows[0].id);
-    }
-
-    const [rows] = await connection.query(
-      'SELECT id FROM branch_master WHERE school_id = ? AND status != 4 ORDER BY is_main_branch DESC, id ASC LIMIT 1',
-      [schoolId]
+    const [bRows] = await connection.query(
+      `SELECT id FROM branch_master
+       WHERE school_id = ? AND status != 4
+         AND (
+           ${isNumeric ? 'id = ? OR ' : ''}
+           LOWER(TRIM(branch_name)) = ?
+           OR LOWER(TRIM(branch_code)) = ?
+         )
+       LIMIT 1`,
+      isNumeric
+        ? [schoolId, Number(cleanBranch), lowerBranch, lowerBranch]
+        : [schoolId, lowerBranch, lowerBranch]
     );
-    if (rows.length === 0) {
-      throw new Error('No active branch found for this school.');
+
+    if (bRows.length === 0) {
+      throw new Error(`Branch "${cleanBranch}" does not exist for this school.`);
     }
-    return Number(rows[0].id);
+
+    return Number(bRows[0].id);
   }
 
   /**
@@ -319,21 +306,20 @@ class StudentCsvModel {
     const lowerTrimmed = trimmed.toLowerCase();
     const isNumeric = /^\d+$/.test(trimmed);
 
-    try {
-      let sql = `SELECT \`${idColumn}\` AS id FROM \`${table}\` WHERE (${
-        isNumeric ? `\`${idColumn}\` = ? OR ` : ''
-      }LOWER(TRIM(\`${nameColumn}\`)) = ?)`;
-      const params = isNumeric ? [Number(trimmed), lowerTrimmed] : [lowerTrimmed];
-      if (schoolId !== null) {
-        sql += ` AND (school_id = ? OR school_id IS NULL)`;
-        params.push(schoolId);
-      }
-      sql += ` LIMIT 1`;
-      const [rows] = await connection.query(sql, params);
-      return rows && rows.length > 0 ? Number(rows[0].id) : null;
-    } catch (_) {
-      return null;
+    let sql = `SELECT \`${idColumn}\` AS id FROM \`${table}\` WHERE (${
+      isNumeric ? `\`${idColumn}\` = ? OR ` : ''
+    }LOWER(TRIM(\`${nameColumn}\`)) = ?)`;
+    const params = isNumeric ? [Number(trimmed), lowerTrimmed] : [lowerTrimmed];
+    if (schoolId !== null) {
+      sql += ` AND school_id = ?`;
+      params.push(schoolId);
     }
+    sql += ` LIMIT 1`;
+    const [rows] = await connection.query(sql, params);
+    if (!rows || rows.length === 0) {
+      throw new Error(`Invalid ${nameColumn}: "${trimmed}" does not exist.`);
+    }
+    return Number(rows[0].id);
   }
 
   /**
@@ -420,12 +406,10 @@ class StudentCsvModel {
           [fFirst, fLast, fOcc, fatherId, schoolId]
         );
       } else {
-        const fPlainPass = fPhone ? String(fPhone).trim() : null;
-        const hashedFatherPass = fPlainPass ? await bcrypt.hash(fPlainPass, 10) : null;
         const [fRes] = await connection.execute(
           `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'Father', 1, NULL, ?, 1, NOW())`,
-          [schoolId, branchId, fFirst, fLast, fPhone, fEmail, fOcc, hashedFatherPass]
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'Father', 1, NULL, NULL, 1, NOW())`,
+          [schoolId, branchId, fFirst, fLast, fPhone, fEmail, fOcc]
         );
         fatherId = fRes.insertId;
 
@@ -478,12 +462,10 @@ class StudentCsvModel {
           [mFirst, mLast, mOcc, motherId, schoolId]
         );
       } else {
-        const mPlainPass = mPhone ? String(mPhone).trim() : null;
-        const hashedMotherPass = mPlainPass ? await bcrypt.hash(mPlainPass, 10) : null;
         const [mRes] = await connection.execute(
           `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'Mother', 2, NULL, ?, 1, NOW())`,
-          [schoolId, branchId, mFirst, mLast, mPhone, mEmail, mOcc, hashedMotherPass]
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'Mother', 2, NULL, NULL, 1, NOW())`,
+          [schoolId, branchId, mFirst, mLast, mPhone, mEmail, mOcc]
         );
         motherId = mRes.insertId;
 
@@ -532,11 +514,9 @@ class StudentCsvModel {
         if (existingGuardianId) {
           guardianId = existingGuardianId;
         } else {
-          const gPlainPass = ogInfo.phone ? String(ogInfo.phone).trim() : null;
-          const hashedGuardianPass = gPlainPass ? await bcrypt.hash(gPlainPass, 10) : null;
           const [gRes] = await connection.execute(
             `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, password, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, ?, 1, NOW())`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, NULL, 1, NOW())`,
             [
               schoolId,
               branchId,
@@ -546,15 +526,12 @@ class StudentCsvModel {
               ogInfo.email,
               ogInfo.occupation,
               ogInfo.relation,
-              hashedGuardianPass,
             ]
           );
           guardianId = gRes.insertId;
         }
       }
     }
-
-    if (!guardianId) guardianId = fatherId || motherId || null;
 
     // 4. Link in student_to_parent
     if (fatherId || motherId || guardianId) {
@@ -567,13 +544,12 @@ class StudentCsvModel {
   }
 
   /**
-   * Sync Current and Permanent Student Addresses into student_address
-   * (matching StudentModel.syncAddresses in growvidya_server).
+   * Sync Current and Permanent Student Addresses into student_address.
    */
   static async syncAddresses(connection, studentId, schoolId, branchId, data) {
     const cAddr = data.current_address || {};
+    const pAddr = data.permanent_address || {};
     const samePerm = data.same_permanent === 1 || data.same_permanent === '1' || data.same_permanent === true ? 1 : 0;
-    const pAddr = samePerm ? cAddr : (data.permanent_address || {});
 
     const cCountry = await this.resolveMasterValue(connection, 'countries', 'name', cAddr.current_country);
     const cState = await this.resolveMasterValue(connection, 'states', 'state', cAddr.current_state, null, 'id_state');
@@ -582,40 +558,65 @@ class StudentCsvModel {
     const cAddr1 = cAddr.current_address_1;
     const cAddr2 = cAddr.current_address_2;
 
-    const pCountry = samePerm
-      ? cCountry
-      : (await this.resolveMasterValue(connection, 'countries', 'name', pAddr.permanent_country)) || cCountry;
-    const pState = samePerm
-      ? cState
-      : (await this.resolveMasterValue(connection, 'states', 'state', pAddr.permanent_state, null, 'id_state')) || cState;
-    const pCity = samePerm
-      ? cCity
-      : (await this.resolveMasterValue(connection, 'cities', 'name', pAddr.permanent_city)) || cCity;
-    const pPostal = pAddr.permanent_postal_code || cPostal;
-    const pAddr1 = pAddr.permanent_address_1 || cAddr1;
-    const pAddr2 = pAddr.permanent_address_2 || cAddr2;
-
     if (cCountry || cState || cCity || cAddr1 || cPostal) {
+      if (!cCountry || !cState || !cCity || !cPostal || !cAddr1) {
+        throw new Error(
+          'All required current address fields (current_country, current_state, current_city, current_postal_code, current_address_1) must be provided.'
+        );
+      }
       await connection.execute(
         `INSERT INTO student_address (school_id, branch_id, student_id, address_type, same_permanent, country, state, city, postal_code, address1, address2, created_at)
          VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-        [schoolId, branchId ? Number(branchId) : null, studentId, samePerm, cCountry, cState, cCity, cPostal, cAddr1, cAddr2]
+        [schoolId, branchId ? Number(branchId) : null, studentId, samePerm, cCountry, cState, cCity, cPostal, cAddr1, cAddr2 || '']
       );
     }
 
-    if (pCountry || pState || pCity || pAddr1 || pPostal) {
-      await connection.execute(
-        `INSERT INTO student_address (school_id, branch_id, student_id, address_type, same_permanent, country, state, city, postal_code, address1, address2, created_at)
-         VALUES (?, ?, ?, 2, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-        [schoolId, branchId ? Number(branchId) : null, studentId, samePerm, pCountry, pState, pCity, pPostal, pAddr1, pAddr2]
-      );
+    if (samePerm) {
+      if (cCountry || cState || cCity || cAddr1 || cPostal) {
+        await connection.execute(
+          `INSERT INTO student_address (school_id, branch_id, student_id, address_type, same_permanent, country, state, city, postal_code, address1, address2, created_at)
+           VALUES (?, ?, ?, 2, 1, ?, ?, ?, ?, ?, ?, NOW())`,
+          [schoolId, branchId ? Number(branchId) : null, studentId, cCountry, cState, cCity, cPostal, cAddr1, cAddr2 || '']
+        );
+      }
+    } else {
+      const pCountry = await this.resolveMasterValue(connection, 'countries', 'name', pAddr.permanent_country);
+      const pState = await this.resolveMasterValue(connection, 'states', 'state', pAddr.permanent_state, null, 'id_state');
+      const pCity = await this.resolveMasterValue(connection, 'cities', 'name', pAddr.permanent_city);
+      const pPostal = pAddr.permanent_postal_code;
+      const pAddr1 = pAddr.permanent_address_1;
+      const pAddr2 = pAddr.permanent_address_2;
+
+      const hasAnyPermOrExplicitZero =
+        data.same_permanent === 0 ||
+        data.same_permanent === '0' ||
+        data.same_permanent === false ||
+        pCountry ||
+        pState ||
+        pCity ||
+        pPostal ||
+        pAddr1 ||
+        pAddr2;
+
+      if (hasAnyPermOrExplicitZero) {
+        if (!pCountry || !pState || !pCity || !pPostal || !pAddr1) {
+          throw new Error(
+            'All required permanent address fields (permanent_country, permanent_state, permanent_city, permanent_postal_code, permanent_address_1) must be provided when same_permanent is 0.'
+          );
+        }
+        await connection.execute(
+          `INSERT INTO student_address (school_id, branch_id, student_id, address_type, same_permanent, country, state, city, postal_code, address1, address2, created_at)
+           VALUES (?, ?, ?, 2, 0, ?, ?, ?, ?, ?, ?, NOW())`,
+          [schoolId, branchId ? Number(branchId) : null, studentId, pCountry, pState, pCity, pPostal, pAddr1, pAddr2 || '']
+        );
+      }
     }
   }
 
   /**
-   * Insert a single validated student record inside its own transaction using StudentModel.create logic.
+   * Insert a single validated student record inside its own transaction.
    */
-  static async insertSingleStudent(connection, schoolId, defaultBranchId, data) {
+  static async insertSingleStudent(connection, schoolId, data) {
     await connection.beginTransaction();
 
     try {
@@ -624,15 +625,18 @@ class StudentCsvModel {
           ? data._resolvedBranchId
           : await this.resolveBranchId(schoolId, data.branch_id, connection);
 
+      if (!data.academic_year || !String(data.academic_year).trim()) {
+        throw new Error('Academic year (academic_year) is required.');
+      }
       const academicYear = await this.resolveMasterValue(connection, 'academic_year_master', 'academic_year', data.academic_year, schoolId);
       const classId = await this.resolveMasterValue(connection, 'class_master', 'class_name', data.class_id, schoolId);
       const sectionId = await this.resolveMasterValue(connection, 'section_master', 'section_name', data.section_id, schoolId);
       const genderId = await this.resolveMasterValue(connection, 'gender_master', 'gender', data.gender);
       const bloodGroupId = await this.resolveMasterValue(connection, 'blood_group_master', 'blood_group', data.blood_group);
       const houseId = await this.resolveMasterValue(connection, 'house_master', 'house_name', data.house, schoolId);
-      const religionId = await this.resolveMasterValue(connection, 'religion_master', 'religion', data.religion);
-      const categoryId = await this.resolveMasterValue(connection, 'student_category_master', 'category', data.category);
-      const motherTongueId = await this.resolveMasterValue(connection, 'mother_tongue_master', 'mother_tongue', data.mother_tongue);
+      const religionId = await this.resolveMasterValue(connection, 'religion_master', 'religion', data.religion, schoolId);
+      const categoryId = await this.resolveMasterValue(connection, 'student_category_master', 'category', data.category, schoolId);
+      const motherTongueId = await this.resolveMasterValue(connection, 'mother_tongue_master', 'mother_tongue', data.mother_tongue, schoolId);
 
       const trimmedEmail =
         data.email_address && String(data.email_address).trim() ? String(data.email_address).trim() : null;
@@ -661,15 +665,10 @@ class StudentCsvModel {
         }
       }
 
-      let defaultPlainPassword = null;
-      if (data.password && String(data.password).trim()) {
-        defaultPlainPassword = String(data.password).trim();
-      } else if (data.date_of_birth && String(data.date_of_birth).trim()) {
-        defaultPlainPassword = String(data.date_of_birth).trim();
-      } else if (trimmedPhone) {
-        defaultPlainPassword = trimmedPhone;
+      if (!data.password || !String(data.password).trim()) {
+        throw new Error('Password (password) is required.');
       }
-      const studentHashedPassword = defaultPlainPassword ? await bcrypt.hash(defaultPlainPassword, 10) : null;
+      const studentHashedPassword = await bcrypt.hash(String(data.password).trim(), 10);
 
       const sql = `
         INSERT INTO student_master (
@@ -717,6 +716,13 @@ class StudentCsvModel {
           data.transport_info.route,
           schoolId
         );
+        const vehicleId = await this.resolveMasterValue(
+          connection,
+          'bus_master',
+          'number_plate',
+          data.transport_info.vehicle_number,
+          schoolId
+        );
         await connection.execute(
           `INSERT INTO student_transport (school_id, branch_id, student_id, route, vehicle_number, pickup_point, drop_point, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
@@ -725,7 +731,7 @@ class StudentCsvModel {
             branchId,
             studentId,
             routeId,
-            data.transport_info.vehicle_number,
+            vehicleId,
             data.transport_info.pickup_point,
             data.transport_info.drop_point,
           ]
@@ -829,7 +835,7 @@ class StudentCsvModel {
    * Process and insert student rows, tracking successfully uploaded records
    * and collecting failed records with their specific failure_reason.
    */
-  static async processAndInsertStudents(schoolId, defaultBranchId, rows) {
+  static async processAndInsertStudents(schoolId, rows) {
     const allAdmissionNumbers = rows
       .map((r) => (r.admission_number ? String(r.admission_number).trim().toLowerCase() : ''))
       .filter(Boolean);
@@ -871,6 +877,12 @@ class StudentCsvModel {
         }
         if (!row.class_id) {
           reasons.push('Class (class_id) is required.');
+        }
+        if (!row.academic_year) {
+          reasons.push('Academic year (academic_year) is required.');
+        }
+        if (!row.password) {
+          reasons.push('Password (password) is required.');
         }
 
         const lowerAdm = row.admission_number ? String(row.admission_number).trim().toLowerCase() : '';
@@ -918,7 +930,7 @@ class StudentCsvModel {
 
         try {
           row._resolvedBranchId = resolvedBranchId;
-          const newStudentId = await this.insertSingleStudent(connection, schoolId, defaultBranchId, row);
+          const newStudentId = await this.insertSingleStudent(connection, schoolId, row);
           insertedIds.push(newStudentId);
           if (lowerAdm) seenAdmissions.add(lowerAdm);
           if (lowerEmail) seenEmails.add(lowerEmail);

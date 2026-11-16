@@ -17,7 +17,7 @@ class UserCsvModel {
    * Excludes `branch_id` if the organization has a single branch; includes it if the organization has multiple branches.
    */
   static async getDynamicHeaders(schoolIdOrReq = null) {
-    const hasMultipleBranches = await organizationHasMultipleBranches(schoolIdOrReq);
+    await organizationHasMultipleBranches(schoolIdOrReq);
 
     const excludedUserCols = new Set([
       'id',
@@ -30,10 +30,6 @@ class UserCsvModel {
       'admin_type',
       'status',
     ]);
-
-    if (!hasMultipleBranches) {
-      excludedUserCols.add('branch_id');
-    }
 
     const excludedRelatedCols = new Set([
       'id',
@@ -122,8 +118,12 @@ class UserCsvModel {
    * Retrieve failed user records batch by batchId or latest for schoolId.
    */
   static getFailedBatch(batchId = null, schoolId = null) {
-    if (batchId && failedUserBatchesById.has(batchId)) {
-      return failedUserBatchesById.get(batchId);
+    if (batchId) {
+      const batch = failedUserBatchesById.get(batchId) || null;
+      if (batch && schoolId && batch.schoolId !== Number(schoolId)) {
+        return null;
+      }
+      return batch;
     }
     if (schoolId && latestFailedUserBatchBySchool.has(Number(schoolId))) {
       return latestFailedUserBatchBySchool.get(Number(schoolId));
@@ -239,48 +239,35 @@ class UserCsvModel {
    *   - Never assigns a random or default branch if missing or invalid.
    */
   static async resolveBranchId(schoolId, branchValue = null, connection = pool) {
-    const hasMultipleBranches = await organizationHasMultipleBranches(schoolId, connection);
     const cleanBranch =
       branchValue !== null && branchValue !== undefined ? String(branchValue).trim() : '';
 
-    if (hasMultipleBranches && !cleanBranch) {
+    if (!cleanBranch) {
       throw new Error('Branch name (branch_name) is required.');
     }
 
-    if (cleanBranch) {
-      const lowerBranch = cleanBranch.toLowerCase();
-      const isNumeric = /^\d+$/.test(cleanBranch);
+    const lowerBranch = cleanBranch.toLowerCase();
+    const isNumeric = /^\d+$/.test(cleanBranch);
 
-      const [bRows] = await connection.query(
-        `SELECT id FROM branch_master
-         WHERE school_id = ? AND status != 4
-           AND (
-             ${isNumeric ? 'id = ? OR ' : ''}
-             LOWER(TRIM(branch_name)) = ?
-             OR LOWER(TRIM(REPLACE(branch_name, '(Main Campus)', ''))) = ?
-             OR LOWER(TRIM(branch_code)) = ?
-           )
-         LIMIT 1`,
-        isNumeric
-          ? [schoolId, Number(cleanBranch), lowerBranch, lowerBranch, lowerBranch]
-          : [schoolId, lowerBranch, lowerBranch, lowerBranch]
-      );
-
-      if (bRows.length === 0) {
-        throw new Error(`Branch "${cleanBranch}" does not exist for this school.`);
-      }
-
-      return Number(bRows[0].id);
-    }
-
-    const [rows] = await connection.query(
-      'SELECT id FROM branch_master WHERE school_id = ? AND status != 4 ORDER BY is_main_branch DESC, id ASC LIMIT 1',
-      [schoolId]
+    const [bRows] = await connection.query(
+      `SELECT id FROM branch_master
+       WHERE school_id = ? AND status != 4
+         AND (
+           ${isNumeric ? 'id = ? OR ' : ''}
+           LOWER(TRIM(branch_name)) = ?
+           OR LOWER(TRIM(branch_code)) = ?
+         )
+       LIMIT 1`,
+      isNumeric
+        ? [schoolId, Number(cleanBranch), lowerBranch, lowerBranch]
+        : [schoolId, lowerBranch, lowerBranch]
     );
-    if (rows.length === 0) {
-      throw new Error('No active branch found for this school.');
+
+    if (bRows.length === 0) {
+      throw new Error(`Branch "${cleanBranch}" does not exist for this school.`);
     }
-    return Number(rows[0].id);
+
+    return Number(bRows[0].id);
   }
 
   /**
@@ -298,13 +285,16 @@ class UserCsvModel {
     const params = isNumeric ? [Number(trimmed), lowerTrimmed] : [lowerTrimmed];
 
     if (schoolId !== null) {
-      sql += ` AND (school_id = ? OR school_id IS NULL)`;
+      sql += ` AND school_id = ?`;
       params.push(schoolId);
     }
     sql += ` LIMIT 1`;
 
     const [rows] = await connection.query(sql, params);
-    return rows && rows.length > 0 ? Number(rows[0].id) : null;
+    if (!rows || rows.length === 0) {
+      throw new Error(`Invalid ${nameColumn}: "${trimmed}" does not exist.`);
+    }
+    return Number(rows[0].id);
   }
 
   /**
@@ -347,7 +337,7 @@ class UserCsvModel {
    * - user_transport
    * - user_hostel
    */
-  static async insertSingleUser(connection, schoolId, defaultBranchId, row) {
+  static async insertSingleUser(connection, schoolId, row) {
     await connection.beginTransaction();
 
     try {
@@ -360,8 +350,7 @@ class UserCsvModel {
       const countryId = await this.resolveMasterValue(connection, 'countries', 'name', row.country || row.country_id);
       const stateId = await this.resolveMasterValue(connection, 'states', 'state', row.state || row.state_id, null, 'id_state');
       const cityId = await this.resolveMasterValue(connection, 'cities', 'name', row.city);
-      const resolvedRoleId = await this.resolveMasterValue(connection, 'role_master', 'role_name', row.role, schoolId);
-      const roleId = resolvedRoleId !== null ? resolvedRoleId : 0;
+      const roleId = await this.resolveMasterValue(connection, 'role_master', 'role_name', row.role, schoolId);
 
       const trimmedEmail = row.email && String(row.email).trim() ? String(row.email).trim() : null;
       const trimmedPhone = row.phone && String(row.phone).trim() ? String(row.phone).trim() : null;
@@ -386,8 +375,10 @@ class UserCsvModel {
         }
       }
 
-      const rawPassword = row.password && String(row.password).trim() ? String(row.password).trim() : null;
-      const hashedPassword = rawPassword ? await bcrypt.hash(rawPassword, 10) : null;
+      if (!row.password || !String(row.password).trim()) {
+        throw new Error('Password (password) is required.');
+      }
+      const hashedPassword = await bcrypt.hash(String(row.password).trim(), 10);
 
       const insertCols = [
         'school_id',
@@ -484,8 +475,8 @@ class UserCsvModel {
         );
         const vehicleId = await this.resolveMasterValue(
           connection,
-          'trans_vehicle_master',
-          'vehicle_number',
+          'bus_master',
+          'number_plate',
           row.vehicle_number,
           schoolId
         );
@@ -544,7 +535,7 @@ class UserCsvModel {
    * Validates each record before inserting, saves valid records even if others fail,
    * and prevents duplicate insertions when failed records are corrected and re-uploaded.
    */
-  static async processUsersInBatches(schoolId, defaultBranchId, rows, customBatchSize = null) {
+  static async processUsersInBatches(schoolId, rows, customBatchSize = null) {
     const parsedBatchSize = parseInt(customBatchSize || process.env.CSV_BATCH_SIZE, 10);
     const batchSize = parsedBatchSize > 0 ? parsedBatchSize : Math.max(1, Math.ceil(rows.length / 10));
 
@@ -593,6 +584,9 @@ class UserCsvModel {
           if (!row.email) {
             reasons.push('Email address (email) is required.');
           }
+          if (!row.password) {
+            reasons.push('Password (password) is required.');
+          }
 
           const lowerEmail = row.email ? String(row.email).trim().toLowerCase() : '';
           if (lowerEmail) {
@@ -630,7 +624,6 @@ class UserCsvModel {
             const newId = await this.insertSingleUser(
               connection,
               schoolId,
-              defaultBranchId,
               row
             );
             insertedIds.push(newId);

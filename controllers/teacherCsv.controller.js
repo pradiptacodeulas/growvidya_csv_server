@@ -70,17 +70,10 @@ class TeacherCsvController {
    */
   static async uploadTeachersCsv(req, res, next) {
     try {
-      const schoolId = extractSchoolIdFromRequest(req) || req.user?.schoolId || req.user?.school_id;
-      const branchId =
-        req.body?.branch_id ||
-        req.body?.branchId ||
-        req.query?.branch_id ||
-        req.query?.branchId ||
-        req.headers?.['x-branch-id'] ||
-        req.headers?.['x-branch'] ||
-        req.user?.branch_id ||
-        req.user?.branchId ||
-        null;
+      const schoolId = extractSchoolIdFromRequest(req);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required in authentication token.', null, 401);
+      }
       const batchSize = req.body?.batch_size || req.query?.batch_size || null;
 
       if (!req.file || !req.file.buffer) {
@@ -126,7 +119,6 @@ class TeacherCsvController {
       // 3. Process and store teacher records step by step in batches
       const result = await TeacherCsvModel.processTeachersInBatches(
         schoolId,
-        branchId,
         rows,
         batchSize
       );

@@ -124,7 +124,7 @@ function parseUserCsvBuffer(buffer) {
       account_number: raw.account_number || null,
       bank_name: raw.bank_name || null,
       ifsc_code: raw.ifsc_code || null,
-      branch_name: bankBranchFromHeader || (schoolBranchFromHeader ? null : raw.branch_name) || null,
+      branch_name: bankBranchFromHeader || null,
       basic_salary:
         raw.basic_salary !== undefined &&
         raw.basic_salary !== '' &&

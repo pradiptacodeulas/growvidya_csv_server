@@ -88,13 +88,13 @@ function parseExcelBuffer(buffer) {
     }
 
     const routeVal = raw.route || raw.transport_route || null;
-    const transportRequired = toFlag(raw.transport_required) ?? (routeVal ? '1' : '0');
+    const transportRequired = toFlag(raw.transport_required);
 
     const hostelNameVal = raw.hostel_name || null;
-    const hostelRequired = toFlag(raw.hostel_required) ?? (hostelNameVal ? '1' : '0');
+    const hostelRequired = toFlag(raw.hostel_required);
 
     const samePermanentVal = toFlag(raw.same_permanent);
-    const samePermanentFlag = samePermanentVal !== null ? Number(samePermanentVal) : 0;
+    const samePermanentFlag = samePermanentVal !== null ? Number(samePermanentVal) : null;
 
     const medicalHistory = [];
     if (raw.medical_condition || raw.medical_description || raw.description) {

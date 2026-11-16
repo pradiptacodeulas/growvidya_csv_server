@@ -46,14 +46,10 @@ class StudentCsvController {
    */
   static async uploadStudentsExcel(req, res, next) {
     try {
-      const schoolId = extractSchoolIdFromRequest(req) || req.user?.schoolId || req.user?.school_id;
-      const branchId =
-        req.body?.branch_id ||
-        req.body?.branchId ||
-        req.query?.branch_id ||
-        req.user?.branch_id ||
-        req.user?.branchId ||
-        null;
+      const schoolId = extractSchoolIdFromRequest(req);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required in authentication token.', null, 401);
+      }
 
       if (!req.file || !req.file.buffer) {
         return ApiResponse.error(res, 'Please upload a valid CSV or Excel (.xlsx, .xls) file.', null, 400);
@@ -92,7 +88,7 @@ class StudentCsvController {
       }
 
       // 3. Process and insert valid records, while collecting failed records and their failure reasons
-      const result = await StudentCsvModel.processAndInsertStudents(schoolId, branchId, rows);
+      const result = await StudentCsvModel.processAndInsertStudents(schoolId, rows);
 
       const summary = {
         total_students: result.totalStudents,

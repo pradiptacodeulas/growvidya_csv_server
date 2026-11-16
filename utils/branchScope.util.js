@@ -2,7 +2,7 @@ const jwt = require('jsonwebtoken');
 const { pool } = require('../config/db.config');
 
 /**
- * Extracts schoolId from an Express request if available (via req.user, query, headers, body, or JWT token/cookies).
+ * Extracts schoolId from an Express request via verified req.user or verified JWT token.
  */
 function extractSchoolIdFromRequest(req) {
   if (!req || typeof req !== 'object') return null;
@@ -12,16 +12,6 @@ function extractSchoolIdFromRequest(req) {
     return Number(directUserSchoolId);
   }
 
-  const paramSchoolId =
-    req.query?.school_id ||
-    req.query?.schoolId ||
-    req.headers?.['x-school-id'] ||
-    req.body?.school_id ||
-    req.body?.schoolId;
-  if (paramSchoolId && !isNaN(Number(paramSchoolId)) && Number(paramSchoolId) > 0) {
-    return Number(paramSchoolId);
-  }
-
   let token = null;
   const authHeader = req.headers?.authorization || req.headers?.Authorization;
   if (authHeader && typeof authHeader === 'string') {
@@ -29,8 +19,6 @@ function extractSchoolIdFromRequest(req) {
     token = /^bearer\s+/i.test(trimmed) ? trimmed.replace(/^bearer\s+/i, '').trim() : trimmed;
   } else if (req.headers?.['x-access-token'] || req.headers?.token) {
     token = String(req.headers['x-access-token'] || req.headers.token).trim();
-  } else if (req.query?.token) {
-    token = String(req.query.token).trim();
   } else if (req.cookies || req.signedCookies) {
     const getCookie = (name) => (name ? req.cookies?.[name] || req.signedCookies?.[name] : null);
     token =
@@ -47,11 +35,9 @@ function extractSchoolIdFromRequest(req) {
     try {
       decoded = jwt.verify(token, process.env.JWT_SECRET);
     } catch (_) {
-      try {
-        decoded = jwt.decode(token);
-      } catch (__) {
-        decoded = null;
-      }
+      const err = new Error('Invalid or expired authentication token.');
+      err.statusCode = 401;
+      throw err;
     }
     const tokenSchoolId = decoded?.schoolId || decoded?.school_id;
     if (tokenSchoolId && !isNaN(Number(tokenSchoolId)) && Number(tokenSchoolId) > 0) {
@@ -63,57 +49,73 @@ function extractSchoolIdFromRequest(req) {
 }
 
 /**
- * Resolves a target school_id from a numeric value, an Express request, or falls back to the primary active school.
+ * Resolves a target school_id from a numeric value or an authenticated Express request.
+ * Throws an error if school_id is missing or invalid.
  */
 async function resolveSchoolId(schoolIdOrReq = null, connection = pool) {
+  let schoolId = null;
+
   if (
     typeof schoolIdOrReq === 'number' ||
     (typeof schoolIdOrReq === 'string' && /^\d+$/.test(schoolIdOrReq.trim()))
   ) {
     const parsed = Number(schoolIdOrReq);
-    if (parsed > 0) return parsed;
+    if (parsed > 0) schoolId = parsed;
+  } else if (schoolIdOrReq && typeof schoolIdOrReq === 'object') {
+    schoolId = extractSchoolIdFromRequest(schoolIdOrReq);
   }
 
-  if (schoolIdOrReq && typeof schoolIdOrReq === 'object') {
-    const extracted = extractSchoolIdFromRequest(schoolIdOrReq);
-    if (extracted) return extracted;
+  if (!schoolId) {
+    const err = new Error('School context required in authentication token.');
+    err.statusCode = 401;
+    throw err;
   }
 
   const [rows] = await connection.query(
-    'SELECT id FROM school_master WHERE status != 4 ORDER BY CASE WHEN status = 1 THEN 0 ELSE 1 END, id ASC LIMIT 1'
+    'SELECT id, status FROM school_master WHERE id = ? AND status != 4 LIMIT 1',
+    [schoolId]
   );
-  return rows.length > 0 ? Number(rows[0].id) : null;
+  if (rows.length === 0) {
+    const err = new Error('School account not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (Number(rows[0].status) !== 1) {
+    const err = new Error('Your school account is inactive. Access is disabled until reactivated.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  return Number(rows[0].id);
 }
 
 /**
  * Checks whether the organization has multiple branches.
- * Returns false if the organization has a single branch, or true if it has multiple branches.
  */
 async function organizationHasMultipleBranches(schoolIdOrReq = null, connection = pool) {
   const schoolId = await resolveSchoolId(schoolIdOrReq, connection);
 
-  if (schoolId) {
-    const [schoolRows] = await connection.query(
-      'SELECT registration_type FROM school_master WHERE id = ? AND status != 4 LIMIT 1',
-      [schoolId]
-    );
-    const [branchRows] = await connection.query(
-      'SELECT COUNT(id) AS branch_count FROM branch_master WHERE school_id = ? AND status != 4',
-      [schoolId]
-    );
-
-    const registrationType = String(schoolRows[0]?.registration_type || 'single')
-      .trim()
-      .toLowerCase();
-    const branchCount = Number(branchRows[0]?.branch_count || 0);
-
-    return registrationType === 'multiple' || branchCount > 1;
+  const [schoolRows] = await connection.query(
+    'SELECT registration_type FROM school_master WHERE id = ? AND status != 4 LIMIT 1',
+    [schoolId]
+  );
+  if (schoolRows.length === 0) {
+    const err = new Error('School account not found.');
+    err.statusCode = 404;
+    throw err;
   }
 
   const [branchRows] = await connection.query(
-    'SELECT COUNT(id) AS branch_count FROM branch_master WHERE status != 4'
+    'SELECT COUNT(id) AS branch_count FROM branch_master WHERE school_id = ? AND status != 4',
+    [schoolId]
   );
-  return Number(branchRows[0]?.branch_count || 0) > 1;
+
+  const registrationType = String(schoolRows[0].registration_type || '')
+    .trim()
+    .toLowerCase();
+  const branchCount = Number(branchRows[0]?.branch_count || 0);
+
+  return registrationType === 'multiple' || branchCount > 1;
 }
 
 module.exports = {
