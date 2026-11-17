@@ -69,7 +69,7 @@ class TeacherCsvModel {
     const [hostelCols] = await pool.query('SHOW COLUMNS FROM teacher_hostel');
     const [socialCols] = await pool.query('SHOW COLUMNS FROM teacher_social_link');
 
-    const headers = [];
+    const headers = ['failure_reason'];
 
     // 1. teacher_master columns
     for (const c of teacherCols) {
@@ -487,17 +487,19 @@ class TeacherCsvModel {
     schoolId = null,
     idColumn = 'id',
     branchId = null,
-    extraFilter = null
+    extraFilter = null,
+    fieldLabel = null
   ) {
     if (value === undefined || value === null || String(value).trim() === '') return null;
     const trimmed = String(value).trim();
     const lowerTrimmed = trimmed.toLowerCase();
+    const noSpaceLower = lowerTrimmed.replace(/\s+/g, '');
     const isNumeric = /^\d+$/.test(trimmed);
 
     let sql = `SELECT \`${idColumn}\` AS id FROM \`${table}\` WHERE (${
       isNumeric ? `\`${idColumn}\` = ? OR ` : ''
-    }LOWER(TRIM(\`${nameColumn}\`)) = ?)`;
-    const params = isNumeric ? [Number(trimmed), lowerTrimmed] : [lowerTrimmed];
+    }LOWER(TRIM(\`${nameColumn}\`)) = ? OR REPLACE(LOWER(TRIM(\`${nameColumn}\`)), ' ', '') = ?)`;
+    const params = isNumeric ? [Number(trimmed), lowerTrimmed, noSpaceLower] : [lowerTrimmed, noSpaceLower];
     if (schoolId !== null) {
       sql += ` AND school_id = ?`;
       params.push(schoolId);
@@ -513,7 +515,7 @@ class TeacherCsvModel {
     sql += ` LIMIT 1`;
     const [rows] = await connection.query(sql, params);
     if (!rows || rows.length === 0) {
-      throw new Error(`Invalid ${nameColumn}: "${trimmed}" does not exist.`);
+      throw new Error(`Invalid ${fieldLabel || nameColumn}: "${trimmed}" does not exist.`);
     }
     return Number(rows[0].id);
   }
@@ -983,13 +985,18 @@ class TeacherCsvModel {
 
         for (const row of batchRows) {
           const reasons = [];
-          let resolvedBranchId = null;
+          const tryResolve = async (fn) => {
+            try {
+              return await fn();
+            } catch (err) {
+              reasons.push(err.message);
+              return null;
+            }
+          };
 
-          try {
-            resolvedBranchId = await this.resolveBranchId(schoolId, row.branch_id, connection);
-          } catch (branchErr) {
-            reasons.push(branchErr.message);
-          }
+          const resolvedBranchId = await tryResolve(() =>
+            this.resolveBranchId(schoolId, row.branch_id, connection)
+          );
 
           if (!row.teacher_id) {
             reasons.push('Teacher ID (teacher_id) is required.');
@@ -1017,6 +1024,7 @@ class TeacherCsvModel {
             } else if (seenTeacherIds.has(lowerTeacherId)) {
               reasons.push(`Duplicate Teacher ID "${row.teacher_id}" in uploaded file.`);
             }
+            seenTeacherIds.add(lowerTeacherId);
           }
 
           const lowerEmail = row.email_address ? String(row.email_address).trim().toLowerCase() : '';
@@ -1026,6 +1034,7 @@ class TeacherCsvModel {
             } else if (seenEmails.has(lowerEmail)) {
               reasons.push(`Duplicate email address "${row.email_address}" in uploaded file.`);
             }
+            seenEmails.add(lowerEmail);
           }
 
           const lowerPhone = row.primary_contact_number
@@ -1037,6 +1046,142 @@ class TeacherCsvModel {
             } else if (seenPhones.has(lowerPhone)) {
               reasons.push(`Duplicate primary contact number "${row.primary_contact_number}" in uploaded file.`);
             }
+            seenPhones.add(lowerPhone);
+          }
+
+          // Validate all master table lookups and address fields so all errors are collected on the first upload
+          if (row.academic_year) {
+            await tryResolve(() =>
+              this.resolveAcademicYearId(connection, schoolId, resolvedBranchId, row.academic_year)
+            );
+          }
+
+          const classId = await tryResolve(() =>
+            this.resolveMasterValue(
+              connection,
+              'class_master',
+              'class_name',
+              row.class,
+              schoolId,
+              'id',
+              resolvedBranchId,
+              null,
+              'class'
+            )
+          );
+
+          await tryResolve(() =>
+            this.resolveMasterValue(
+              connection,
+              'section_master',
+              'section_name',
+              row.section,
+              schoolId,
+              'id',
+              resolvedBranchId,
+              classId ? { column: 'class_id', value: classId } : null,
+              'section'
+            )
+          );
+
+          await tryResolve(() =>
+            this.resolveMasterValue(
+              connection,
+              'subject_master',
+              'subject_name',
+              row.subject,
+              schoolId,
+              'id',
+              resolvedBranchId,
+              classId ? { column: 'class_id', value: classId } : null,
+              'subject'
+            )
+          );
+
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'gender_master', 'gender', row.gender, null, 'id', null, null, 'gender')
+          );
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'blood_group_master', 'blood_group', row.blood_group, null, 'id', null, null, 'blood_group')
+          );
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'marital_master', 'marital_status', row.marital_status, null, 'id', null, null, 'marital_status')
+          );
+
+          const curAddr = row.current_address || {};
+          const hasCurrentAddr = Object.values(curAddr).some((v) => v !== null && v !== '');
+          if (hasCurrentAddr) {
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'countries', 'name', curAddr.country, null, 'id', null, null, 'current_country')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'states', 'state', curAddr.state, null, 'id_state', null, null, 'current_state')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'cities', 'name', curAddr.city, null, 'id', null, null, 'current_city')
+            );
+          }
+
+          const samePerm = row.same_permanent ? 1 : 0;
+          const permAddr = row.permanent_address || {};
+          const hasPermAddr = Object.values(permAddr).some((v) => v !== null && v !== '');
+          if (!samePerm && hasPermAddr) {
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'countries', 'name', permAddr.country, null, 'id', null, null, 'permanent_country')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'states', 'state', permAddr.state, null, 'id_state', null, null, 'permanent_state')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'cities', 'name', permAddr.city, null, 'id', null, null, 'permanent_city')
+            );
+          }
+
+          const payroll = row.payroll || {};
+          if (
+            payroll.epf_no ||
+            payroll.basic_salary !== null ||
+            payroll.contract_type ||
+            payroll.work_shift ||
+            payroll.work_location ||
+            payroll.date_of_leaving
+          ) {
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'contract_type_master', 'contract_type', payroll.contract_type, null, 'id', null, null, 'contract_type')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'shift_master', 'shift_name', payroll.work_shift, schoolId, 'id', resolvedBranchId, null, 'work_shift')
+            );
+          }
+
+          const transport = row.transport || {};
+          if (transport.route || transport.vehicle_number || transport.pickup_point || transport.drop_point) {
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'trans_route_master', 'transport_route', transport.route, schoolId, 'id', resolvedBranchId, null, 'route')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'bus_master', 'number_plate', transport.vehicle_number, schoolId, 'id', resolvedBranchId, null, 'vehicle_number')
+            );
+          }
+
+          const hostel = row.hostel || {};
+          if (hostel.hostel_name || hostel.room_number) {
+            const hostelId = await tryResolve(() =>
+              this.resolveMasterValue(connection, 'hostel_name_master', 'hostel_name', hostel.hostel_name, schoolId, 'id', resolvedBranchId, null, 'hostel_name')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(
+                connection,
+                'hostel_room_master',
+                'room_number',
+                hostel.room_number,
+                schoolId,
+                'id',
+                resolvedBranchId,
+                hostelId ? { column: 'hostel_id', value: hostelId } : null,
+                'room_number'
+              )
+            );
           }
 
           if (reasons.length > 0) {
@@ -1061,9 +1206,6 @@ class TeacherCsvModel {
               row
             );
             insertedIds.push(newId);
-            if (lowerTeacherId) seenTeacherIds.add(lowerTeacherId);
-            if (lowerEmail) seenEmails.add(lowerEmail);
-            if (lowerPhone) seenPhones.add(lowerPhone);
           } catch (dbErr) {
             failedRecords.push({
               row_number: row._rowNumber,

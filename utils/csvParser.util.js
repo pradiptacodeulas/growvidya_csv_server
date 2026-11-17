@@ -222,10 +222,12 @@ function parseExcelBuffer(buffer) {
 
 /**
  * Generates an Excel (.xlsx) workbook buffer from the dynamic database column headers.
+ * Places `failure_reason` as the first column.
  */
 function generateExcelTemplateBuffer(headers = []) {
+  const finalHeaders = ['failure_reason', ...headers.filter((h) => h && h !== 'failure_reason')];
   const workbook = xlsx.utils.book_new();
-  const worksheet = xlsx.utils.aoa_to_sheet([headers]);
+  const worksheet = xlsx.utils.aoa_to_sheet([finalHeaders]);
   xlsx.utils.book_append_sheet(workbook, worksheet, 'Students');
   return xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx' });
 }
@@ -239,17 +241,18 @@ function escapeCsvCell(val) {
 }
 
 /**
- * Generates a CSV buffer dynamically from the failed records' columns + `failure_reason`.
+ * Generates a CSV buffer dynamically with `failure_reason` as the first column followed by all student columns.
  */
 function generateFailedRecordsCsvBuffer(failedRecords = [], dynamicHeaders = []) {
-  const baseHeaders =
+  const baseHeaders = (
     dynamicHeaders && dynamicHeaders.length > 0
       ? dynamicHeaders
       : failedRecords.length > 0 && failedRecords[0].student_data
       ? Object.keys(failedRecords[0].student_data)
-      : [];
+      : []
+  ).filter((h) => h && h !== 'failure_reason');
 
-  const headers = [...baseHeaders, 'failure_reason'];
+  const headers = ['failure_reason', ...baseHeaders];
   const lines = [headers.map(escapeCsvCell).join(',')];
 
   for (const item of failedRecords) {
@@ -260,8 +263,7 @@ function generateFailedRecordsCsvBuffer(failedRecords = [], dynamicHeaders = [])
       }
       return escapeCsvCell(flat[col] ?? '');
     });
-    rowCells.push(escapeCsvCell(item.failure_reason || ''));
-    lines.push(rowCells.join(','));
+    lines.push([escapeCsvCell(item.failure_reason || ''), ...rowCells].join(','));
   }
 
   return Buffer.from(lines.join('\r\n') + '\r\n', 'utf8');

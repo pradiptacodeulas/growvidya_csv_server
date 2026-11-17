@@ -76,7 +76,7 @@ function parseUserCsvBuffer(buffer) {
           if (
             (firstNameIdx !== -1 && idx < firstNameIdx) ||
             (ifscIdx !== -1 && idx < ifscIdx) ||
-            (ifscIdx === -1 && idx === 0)
+            (ifscIdx === -1 && idx <= 1)
           ) {
             schoolBranchFromHeader = val;
           } else {
@@ -149,34 +149,39 @@ function parseUserCsvBuffer(buffer) {
 
 /**
  * Generates an Excel (.xlsx) workbook buffer from the dynamic User Model database column headers.
+ * Places `failure_reason` as the first column.
  */
 function generateUserExcelTemplateBuffer(headers = []) {
+  const finalHeaders = ['failure_reason', ...headers.filter((h) => h && h !== 'failure_reason')];
   const workbook = xlsx.utils.book_new();
-  const worksheet = xlsx.utils.aoa_to_sheet([headers]);
+  const worksheet = xlsx.utils.aoa_to_sheet([finalHeaders]);
   xlsx.utils.book_append_sheet(workbook, worksheet, 'Users');
   return xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx' });
 }
 
 /**
  * Generates a CSV template buffer from the dynamic User Model database column headers.
+ * Places `failure_reason` as the first column.
  */
 function generateUserCsvTemplateBuffer(headers = []) {
-  const line = headers.map(escapeCsvCell).join(',');
+  const finalHeaders = ['failure_reason', ...headers.filter((h) => h && h !== 'failure_reason')];
+  const line = finalHeaders.map(escapeCsvCell).join(',');
   return Buffer.from(line + '\r\n', 'utf8');
 }
 
 /**
- * Generates a CSV buffer dynamically from the failed user records' columns + `failure_reason`.
+ * Generates a CSV buffer dynamically with `failure_reason` as the first column followed by all user columns.
  */
 function generateFailedUsersCsvBuffer(failedRecords = [], dynamicHeaders = []) {
-  const baseHeaders =
+  const baseHeaders = (
     dynamicHeaders && dynamicHeaders.length > 0
       ? dynamicHeaders
       : failedRecords.length > 0 && failedRecords[0].user_data
       ? Object.keys(failedRecords[0].user_data)
-      : [];
+      : []
+  ).filter((h) => h && h !== 'failure_reason');
 
-  const headers = [...baseHeaders, 'failure_reason'];
+  const headers = ['failure_reason', ...baseHeaders];
   const lines = [headers.map(escapeCsvCell).join(',')];
 
   const firstNameIdx = baseHeaders.indexOf('first_name');
@@ -194,8 +199,7 @@ function generateFailedUsersCsvBuffer(failedRecords = [], dynamicHeaders = []) {
       }
       return escapeCsvCell(flat[col] ?? '');
     });
-    rowCells.push(escapeCsvCell(item.failure_reason || ''));
-    lines.push(rowCells.join(','));
+    lines.push([escapeCsvCell(item.failure_reason || ''), ...rowCells].join(','));
   }
 
   return Buffer.from(lines.join('\r\n') + '\r\n', 'utf8');

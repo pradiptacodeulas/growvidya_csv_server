@@ -237,34 +237,39 @@ function parseTeacherCsvBuffer(buffer) {
 
 /**
  * Generates an Excel (.xlsx) workbook buffer from the dynamic Teacher Model database column headers.
+ * Places `failure_reason` as the first column.
  */
 function generateTeacherExcelTemplateBuffer(headers = []) {
+  const finalHeaders = ['failure_reason', ...headers.filter((h) => h && h !== 'failure_reason')];
   const workbook = xlsx.utils.book_new();
-  const worksheet = xlsx.utils.aoa_to_sheet([headers]);
+  const worksheet = xlsx.utils.aoa_to_sheet([finalHeaders]);
   xlsx.utils.book_append_sheet(workbook, worksheet, 'Teachers');
   return xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx' });
 }
 
 /**
  * Generates a CSV template buffer from the dynamic Teacher Model database column headers.
+ * Places `failure_reason` as the first column.
  */
 function generateTeacherCsvTemplateBuffer(headers = []) {
-  const line = headers.map(escapeCsvCell).join(',');
+  const finalHeaders = ['failure_reason', ...headers.filter((h) => h && h !== 'failure_reason')];
+  const line = finalHeaders.map(escapeCsvCell).join(',');
   return Buffer.from(line + '\r\n', 'utf8');
 }
 
 /**
- * Generates a CSV buffer dynamically from the failed teacher records' columns + `failure_reason`.
+ * Generates a CSV buffer dynamically with `failure_reason` as the first column followed by all teacher columns.
  */
 function generateFailedTeachersCsvBuffer(failedRecords = [], dynamicHeaders = []) {
-  const baseHeaders =
+  const baseHeaders = (
     dynamicHeaders && dynamicHeaders.length > 0
       ? dynamicHeaders
       : failedRecords.length > 0 && failedRecords[0].teacher_data
       ? Object.keys(failedRecords[0].teacher_data)
-      : [];
+      : []
+  ).filter((h) => h && h !== 'failure_reason');
 
-  const headers = [...baseHeaders, 'failure_reason'];
+  const headers = ['failure_reason', ...baseHeaders];
   const lines = [headers.map(escapeCsvCell).join(',')];
 
   const ifscIdx = baseHeaders.indexOf('ifsc_code');
@@ -283,8 +288,7 @@ function generateFailedTeachersCsvBuffer(failedRecords = [], dynamicHeaders = []
       }
       return escapeCsvCell(flat[col] ?? '');
     });
-    rowCells.push(escapeCsvCell(item.failure_reason || ''));
-    lines.push(rowCells.join(','));
+    lines.push([escapeCsvCell(item.failure_reason || ''), ...rowCells].join(','));
   }
 
   return Buffer.from(lines.join('\r\n') + '\r\n', 'utf8');

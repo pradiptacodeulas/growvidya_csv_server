@@ -51,7 +51,7 @@ class UserCsvModel {
     const [transportCols] = await pool.query('SHOW COLUMNS FROM user_transport');
     const [hostelCols] = await pool.query('SHOW COLUMNS FROM user_hostel');
 
-    const headers = [];
+    const headers = ['failure_reason'];
 
     // 1. user_master columns
     for (const c of userCols) {
@@ -273,16 +273,17 @@ class UserCsvModel {
   /**
    * Resolve master table lookup values dynamically from the database by ID or display name.
    */
-  static async resolveMasterValue(connection, table, nameColumn, value, schoolId = null, idColumn = 'id') {
+  static async resolveMasterValue(connection, table, nameColumn, value, schoolId = null, idColumn = 'id', fieldLabel = null) {
     if (value === undefined || value === null || String(value).trim() === '') return null;
     const trimmed = String(value).trim();
     const lowerTrimmed = trimmed.toLowerCase();
+    const noSpaceLower = lowerTrimmed.replace(/\s+/g, '');
     const isNumeric = /^\d+$/.test(trimmed);
 
     let sql = `SELECT \`${idColumn}\` AS id FROM \`${table}\` WHERE (${
       isNumeric ? `\`${idColumn}\` = ? OR ` : ''
-    }LOWER(TRIM(\`${nameColumn}\`)) = ?)`;
-    const params = isNumeric ? [Number(trimmed), lowerTrimmed] : [lowerTrimmed];
+    }LOWER(TRIM(\`${nameColumn}\`)) = ? OR REPLACE(LOWER(TRIM(\`${nameColumn}\`)), ' ', '') = ?)`;
+    const params = isNumeric ? [Number(trimmed), lowerTrimmed, noSpaceLower] : [lowerTrimmed, noSpaceLower];
 
     if (schoolId !== null) {
       sql += ` AND school_id = ?`;
@@ -292,7 +293,7 @@ class UserCsvModel {
 
     const [rows] = await connection.query(sql, params);
     if (!rows || rows.length === 0) {
-      throw new Error(`Invalid ${nameColumn}: "${trimmed}" does not exist.`);
+      throw new Error(`Invalid ${fieldLabel || nameColumn}: "${trimmed}" does not exist.`);
     }
     return Number(rows[0].id);
   }
@@ -567,13 +568,18 @@ class UserCsvModel {
 
         for (const row of batchRows) {
           const reasons = [];
-          let resolvedBranchId = null;
+          const tryResolve = async (fn) => {
+            try {
+              return await fn();
+            } catch (err) {
+              reasons.push(err.message);
+              return null;
+            }
+          };
 
-          try {
-            resolvedBranchId = await this.resolveBranchId(schoolId, row.branch_id, connection);
-          } catch (branchErr) {
-            reasons.push(branchErr.message);
-          }
+          const resolvedBranchId = await tryResolve(() =>
+            this.resolveBranchId(schoolId, row.branch_id, connection)
+          );
 
           if (!row.first_name) {
             reasons.push('First name (first_name) is required.');
@@ -595,6 +601,7 @@ class UserCsvModel {
             } else if (seenEmails.has(lowerEmail)) {
               reasons.push(`Duplicate email address "${row.email}" in uploaded file.`);
             }
+            seenEmails.add(lowerEmail);
           }
 
           const lowerPhone = row.phone ? String(row.phone).trim().toLowerCase() : '';
@@ -604,6 +611,45 @@ class UserCsvModel {
             } else if (seenPhones.has(lowerPhone)) {
               reasons.push(`Duplicate phone number "${row.phone}" in uploaded file.`);
             }
+            seenPhones.add(lowerPhone);
+          }
+
+          // Validate all master table lookups so all errors are collected on the first upload
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'gender_master', 'gender', row.gender, null, 'id', 'gender')
+          );
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'blood_group_master', 'blood_group', row.blood_group, null, 'id', 'blood_group')
+          );
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'countries', 'name', row.country || row.country_id, null, 'id', 'country')
+          );
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'states', 'state', row.state || row.state_id, null, 'id_state', 'state')
+          );
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'cities', 'name', row.city, null, 'id', 'city')
+          );
+          await tryResolve(() =>
+            this.resolveMasterValue(connection, 'role_master', 'role_name', row.role, schoolId, 'id', 'role')
+          );
+
+          if (row.route || row.vehicle_number || row.pickup_point || row.drop_point) {
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'trans_route_master', 'transport_route', row.route, schoolId, 'id', 'route')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'bus_master', 'number_plate', row.vehicle_number, schoolId, 'id', 'vehicle_number')
+            );
+          }
+
+          if (row.hostel_name || row.room_number) {
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'hostel_name_master', 'hostel_name', row.hostel_name, schoolId, 'id', 'hostel_name')
+            );
+            await tryResolve(() =>
+              this.resolveMasterValue(connection, 'hostel_room_master', 'room_number', row.room_number, schoolId, 'id', 'room_number')
+            );
           }
 
           if (reasons.length > 0) {
@@ -627,8 +673,6 @@ class UserCsvModel {
               row
             );
             insertedIds.push(newId);
-            if (lowerEmail) seenEmails.add(lowerEmail);
-            if (lowerPhone) seenPhones.add(lowerPhone);
           } catch (dbErr) {
             failedRecords.push({
               row_number: row._rowNumber,
