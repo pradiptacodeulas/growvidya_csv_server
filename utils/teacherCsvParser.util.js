@@ -142,7 +142,6 @@ function parseTeacherCsvBuffer(buffer) {
       last_name: raw.last_name || null,
       class: raw.class || raw.class_id || null,
       section: raw.section || raw.section_id || null,
-      subject: raw.subject || raw.subject_id || null,
       gender: raw.gender || null,
       primary_contact_number: raw.primary_contact_number || raw.phone || null,
       email_address: raw.email_address || raw.email || null,

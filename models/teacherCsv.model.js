@@ -31,6 +31,7 @@ class TeacherCsvModel {
       'id',
       'school_id',
       'picture',
+      'subject',
       'address1',
       'address2',
       'country',
@@ -605,16 +606,7 @@ class TeacherCsvModel {
         branchId,
         classId ? { column: 'class_id', value: classId } : null
       );
-      const subjectId = await this.resolveMasterValue(
-        connection,
-        'subject_master',
-        'subject_name',
-        row.subject,
-        schoolId,
-        'id',
-        branchId,
-        classId ? { column: 'class_id', value: classId } : null
-      );
+      const subjectId = null;
       const genderId = await this.resolveMasterValue(connection, 'gender_master', 'gender', row.gender);
       const bloodGroupId = await this.resolveMasterValue(connection, 'blood_group_master', 'blood_group', row.blood_group);
       const maritalId = await this.resolveMasterValue(connection, 'marital_master', 'marital_status', row.marital_status);
@@ -1081,20 +1073,6 @@ class TeacherCsvModel {
               resolvedBranchId,
               classId ? { column: 'class_id', value: classId } : null,
               'section'
-            )
-          );
-
-          await tryResolve(() =>
-            this.resolveMasterValue(
-              connection,
-              'subject_master',
-              'subject_name',
-              row.subject,
-              schoolId,
-              'id',
-              resolvedBranchId,
-              classId ? { column: 'class_id', value: classId } : null,
-              'subject'
             )
           );
 
