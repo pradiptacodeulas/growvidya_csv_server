@@ -304,7 +304,7 @@ class TeacherCsvModel {
   }
 
   /**
-   * Resolve academic year ID from academic_year_master by value/ID.
+   * Resolve academic year ID from academic_year_master by value/ID/formatted range.
    */
   static async resolveAcademicYearId(connection, schoolId, branchId, academicYearVal) {
     if (academicYearVal === undefined || academicYearVal === null || String(academicYearVal).trim() === '') {
@@ -312,30 +312,168 @@ class TeacherCsvModel {
     }
 
     const trimmed = String(academicYearVal).trim();
-    const lowerTrimmed = trimmed.toLowerCase();
-    const noSpaceLower = lowerTrimmed.replace(/\s+/g, '');
+    const normalize = (val) => {
+      if (val === undefined || val === null) return '';
+      return String(val)
+        .replace(/\(\s*current\s*\)/gi, '')
+        .replace(/[\u2010-\u2015\u2212\/]/g, '-')
+        .replace(/\bto\b/gi, '-')
+        .replace(/\s+/g, '')
+        .trim()
+        .toLowerCase();
+    };
+
+    const expandShortRange = (norm) => {
+      const m = norm.match(/^((?:19|20)\d{2})-(\d{2})$/);
+      if (m) {
+        return `${m[1]}-${m[1].slice(0, 2)}${m[2]}`;
+      }
+      return norm;
+    };
+
+    const inputNorm = normalize(trimmed);
+    const inputExpanded = expandShortRange(inputNorm);
     const isNumeric = /^\d+$/.test(trimmed);
 
-    const [matchedRows] = await connection.query(
-      `SELECT id FROM academic_year_master
-       WHERE school_id = ? AND status = 1
-         AND (branch_id = ? OR branch_id IS NULL)
-         AND (
-           LOWER(TRIM(academic_year)) = ?
-           OR REPLACE(LOWER(TRIM(academic_year)), ' ', '') = ?
-           ${isNumeric ? 'OR id = ?' : ''}
-         )
-       LIMIT 1`,
-      isNumeric
-        ? [schoolId, branchId, lowerTrimmed, noSpaceLower, Number(trimmed)]
-        : [schoolId, branchId, lowerTrimmed, noSpaceLower]
+    const [rows] = await connection.query(
+      `SELECT id, school_id, branch_id, academic_year, start_date, end_date, is_current, status
+       FROM academic_year_master
+       WHERE school_id = ? AND (status != 4 OR status IS NULL)`,
+      [schoolId]
     );
 
-    if (matchedRows.length === 0) {
-      throw new Error(`Academic year "${trimmed}" does not exist for this school.`);
+    if (!rows || rows.length === 0) {
+      throw new Error(`Invalid academic_year: "${trimmed}" does not exist.`);
     }
 
-    return Number(matchedRows[0].id);
+    const targetBranch = branchId !== null && branchId !== undefined ? Number(branchId) : null;
+    const sortedRows = [...rows].sort((a, b) => {
+      const branchRank = (r) => {
+        if (targetBranch && Number(r.branch_id) === targetBranch) return 0;
+        if (r.branch_id === null || r.branch_id === undefined || Number(r.branch_id) === 0) return 1;
+        return 2;
+      };
+      const brDiff = branchRank(a) - branchRank(b);
+      if (brDiff !== 0) return brDiff;
+
+      const statusA = Number(a.status) === 1 ? 0 : 1;
+      const statusB = Number(b.status) === 1 ? 0 : 1;
+      if (statusA !== statusB) return statusA - statusB;
+
+      const currA = Number(a.is_current) === 1 ? 0 : 1;
+      const currB = Number(b.is_current) === 1 ? 0 : 1;
+      if (currA !== currB) return currA - currB;
+
+      return Number(b.id) - Number(a.id);
+    });
+
+    const monthNamesFull = [
+      'january', 'february', 'march', 'april', 'may', 'june',
+      'july', 'august', 'september', 'october', 'november', 'december',
+    ];
+    const monthNamesShort = [
+      'jan', 'feb', 'mar', 'apr', 'may', 'jun',
+      'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
+    ];
+
+    const getRowCandidates = (r) => {
+      const rawNorm = normalize(r.academic_year);
+      const rawExpanded = expandShortRange(rawNorm);
+      const derived = new Set();
+
+      let startY = null;
+      let endY = null;
+      let startM = null;
+      let endM = null;
+
+      if (r.start_date) {
+        const sm = String(r.start_date).match(/^(\d{4})(?:-(\d{1,2}))?/);
+        if (sm) {
+          startY = parseInt(sm[1], 10);
+          if (sm[2]) startM = parseInt(sm[2], 10) - 1;
+        }
+      }
+      if (r.end_date) {
+        const em = String(r.end_date).match(/^(\d{4})(?:-(\d{1,2}))?/);
+        if (em) {
+          endY = parseInt(em[1], 10);
+          if (em[2]) endM = parseInt(em[2], 10) - 1;
+        }
+      }
+      if (!startY && r.academic_year) {
+        const ym = String(r.academic_year).match(/^(\d{4})/);
+        if (ym) startY = parseInt(ym[1], 10);
+      }
+
+      if (startY && endY) {
+        derived.add(`${startY}-${endY}`);
+        if (endY <= startY) {
+          derived.add(`${startY}-${startY + 1}`);
+        }
+      } else if (startY) {
+        derived.add(`${startY}-${startY + 1}`);
+      }
+
+      if (r.academic_year && /^\d{4}$/.test(String(r.academic_year).trim())) {
+        const y4 = parseInt(String(r.academic_year).trim(), 10);
+        derived.add(`${y4}-${y4 + 1}`);
+      }
+
+      if (startY && endY && startM !== null && endM !== null && startM >= 0 && startM < 12 && endM >= 0 && endM < 12) {
+        derived.add(`${monthNamesFull[startM]}${startY}-${monthNamesFull[endM]}${endY}`);
+        derived.add(`${monthNamesShort[startM]}${startY}-${monthNamesShort[endM]}${endY}`);
+      }
+
+      if (r.start_date && r.end_date) {
+        derived.add(normalize(`${r.start_date}-${r.end_date}`));
+      }
+
+      return { rawNorm, rawExpanded, derived, startY };
+    };
+
+    const rowMeta = sortedRows.map((r) => ({ row: r, ...getRowCandidates(r) }));
+
+    // 1. Exact match on raw academic_year column (normalized)
+    for (const item of rowMeta) {
+      if (
+        item.rawNorm &&
+        (item.rawNorm === inputNorm ||
+          item.rawNorm === inputExpanded ||
+          item.rawExpanded === inputNorm ||
+          item.rawExpanded === inputExpanded)
+      ) {
+        return Number(item.row.id);
+      }
+    }
+
+    // 2. Match on formatted year range / month-year title derived from start_date & end_date
+    for (const item of rowMeta) {
+      if (item.derived.has(inputNorm) || item.derived.has(inputExpanded)) {
+        return Number(item.row.id);
+      }
+    }
+
+    // 3. Match on numeric ID
+    if (isNumeric) {
+      const numVal = Number(trimmed);
+      for (const item of rowMeta) {
+        if (Number(item.row.id) === numVal) {
+          return Number(item.row.id);
+        }
+      }
+    }
+
+    // 4. Match 4-digit year input against start year of a range record
+    if (/^\d{4}$/.test(inputNorm)) {
+      const y4 = Number(inputNorm);
+      for (const item of rowMeta) {
+        if (item.startY === y4 || (item.rawNorm && item.rawNorm.startsWith(`${inputNorm}-`))) {
+          return Number(item.row.id);
+        }
+      }
+    }
+
+    throw new Error(`Invalid academic_year: "${trimmed}" does not exist.`);
   }
 
   /**
