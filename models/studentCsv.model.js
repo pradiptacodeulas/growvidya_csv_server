@@ -200,7 +200,9 @@ class StudentCsvModel {
   static async getCurrentStudentCount(schoolId) {
     const targetSchoolId = parseInt(schoolId, 10);
     const [rows] = await pool.query(
-      'SELECT COUNT(id) AS count FROM student_master WHERE school_id = ? AND status NOT IN (0, 4)',
+      `SELECT COUNT(DISTINCT COALESCE(NULLIF(LOWER(TRIM(admission_number)), ''), CAST(id AS CHAR))) AS count
+       FROM student_master
+       WHERE school_id = ? AND status NOT IN (0, 4)`,
       [targetSchoolId]
     );
     return Number(rows[0]?.count || 0);
