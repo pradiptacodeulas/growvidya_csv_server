@@ -504,6 +504,139 @@ class StudentCsvModel {
   }
 
   /**
+   * Resolve section ID scoped to the student's class_id and school_id.
+   */
+  static async resolveSectionId(connection, schoolId, classId, value) {
+    if (value === undefined || value === null || String(value).trim() === '') return null;
+    const trimmed = String(value).trim();
+    const lowerTrimmed = trimmed.toLowerCase();
+    const noSpaceLower = lowerTrimmed.replace(/\s+/g, '');
+    const isNumeric = /^\d+$/.test(trimmed);
+
+    if (classId) {
+      let sql = `SELECT id FROM section_master WHERE school_id = ? AND class_id = ? AND (status != 4 OR status IS NULL) AND (${
+        isNumeric ? 'id = ? OR ' : ''
+      }LOWER(TRIM(section_name)) = ? OR REPLACE(LOWER(TRIM(section_name)), ' ', '') = ?) LIMIT 1`;
+      const params = isNumeric
+        ? [schoolId, Number(classId), Number(trimmed), lowerTrimmed, noSpaceLower]
+        : [schoolId, Number(classId), lowerTrimmed, noSpaceLower];
+      const [rows] = await connection.query(sql, params);
+      if (rows && rows.length > 0) {
+        return Number(rows[0].id);
+      }
+      throw new Error(`Invalid section_id: "${trimmed}" does not exist for the selected class.`);
+    }
+
+    return await this.resolveMasterValue(connection, 'section_master', 'section_name', value, schoolId, 'id', 'section_id');
+  }
+
+  static getLocalTodayDate() {
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const day = String(now.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  static parseAndValidateDate(rawVal, { fieldLabel = 'Date', allowFuture = true, minYear = 1900, maxDateYMD = null } = {}) {
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
+      return { valid: true, value: null, isEmpty: true };
+    }
+
+    const str = String(rawVal).trim();
+    if (/^0{4}[-/]0{1,2}[-/]0{1,2}/.test(str)) {
+      return { valid: false, isEmpty: false, error: `Invalid ${fieldLabel}: "${str}" is not a valid calendar date.` };
+    }
+
+    let year = null;
+    let month = null;
+    let day = null;
+
+    const ymdMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)?$/);
+    const dmyMatch = !ymdMatch
+      ? str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)?$/)
+      : null;
+
+    if (ymdMatch) {
+      year = Number(ymdMatch[1]);
+      month = Number(ymdMatch[2]);
+      day = Number(ymdMatch[3]);
+    } else if (dmyMatch) {
+      day = Number(dmyMatch[1]);
+      month = Number(dmyMatch[2]);
+      year = Number(dmyMatch[3]);
+    } else {
+      return {
+        valid: false,
+        isEmpty: false,
+        error: `Invalid ${fieldLabel}: "${str}" is not a valid calendar date.`,
+      };
+    }
+
+    if (
+      !Number.isInteger(year) ||
+      !Number.isInteger(month) ||
+      !Number.isInteger(day) ||
+      year < minYear ||
+      year > 9999 ||
+      month < 1 ||
+      month > 12 ||
+      day < 1
+    ) {
+      return {
+        valid: false,
+        isEmpty: false,
+        error: `Invalid ${fieldLabel}: "${str}" is not a valid calendar date.`,
+      };
+    }
+
+    const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    const maxDays = [31, isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+    if (day > maxDays) {
+      return {
+        valid: false,
+        isEmpty: false,
+        error: `Invalid ${fieldLabel}: "${str}" is not a valid calendar date.`,
+      };
+    }
+
+    const normalizedYMD = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
+    if (!allowFuture && normalizedYMD > this.getLocalTodayDate()) {
+      return {
+        valid: false,
+        isEmpty: false,
+        error: `Invalid ${fieldLabel}: "${str}" cannot be in the future.`,
+      };
+    }
+
+    if (maxDateYMD && normalizedYMD > maxDateYMD) {
+      return {
+        valid: false,
+        isEmpty: false,
+        error: `Invalid ${fieldLabel}: "${str}" cannot be after admission_date.`,
+      };
+    }
+
+    return { valid: true, isEmpty: false, value: normalizedYMD };
+  }
+
+  static validateRollNumberFormat(rollVal) {
+    if (rollVal === undefined || rollVal === null || String(rollVal).trim() === '') {
+      return { valid: true, isEmpty: true, value: null };
+    }
+    const trimmed = String(rollVal).trim();
+    if (!/^[1-9]\d{0,19}$/.test(trimmed)) {
+      return {
+        valid: false,
+        isEmpty: false,
+        error: `Invalid roll_number "${trimmed}". Roll number must be a positive whole number.`,
+      };
+    }
+    return { valid: true, isEmpty: false, value: trimmed };
+  }
+
+  /**
    * Check which admission numbers, email addresses, or phone numbers already exist in student_master.
    */
   static async checkExistingDuplicates(schoolId, admissionNumbers = [], emails = [], phones = []) {
@@ -811,13 +944,63 @@ class StudentCsvModel {
       }
       const academicYear = await this.resolveAcademicYearId(connection, schoolId, branchId, data.academic_year);
       const classId = await this.resolveMasterValue(connection, 'class_master', 'class_name', data.class_id, schoolId);
-      const sectionId = await this.resolveMasterValue(connection, 'section_master', 'section_name', data.section_id, schoolId);
+      const sectionId = await this.resolveSectionId(connection, schoolId, classId, data.section_id);
       const genderId = await this.resolveMasterValue(connection, 'gender_master', 'gender', data.gender);
       const bloodGroupId = await this.resolveMasterValue(connection, 'blood_group_master', 'blood_group', data.blood_group);
       const houseId = await this.resolveMasterValue(connection, 'house_master', 'house_name', data.house, schoolId);
       const religionId = await this.resolveMasterValue(connection, 'religion_master', 'religion', data.religion, schoolId);
       const categoryId = await this.resolveMasterValue(connection, 'student_category_master', 'category', data.category, schoolId);
       const motherTongueId = await this.resolveMasterValue(connection, 'mother_tongue_master', 'mother_tongue', data.mother_tongue, schoolId);
+
+      const admDateCheck = this.parseAndValidateDate(data.admission_date, {
+        fieldLabel: 'admission_date',
+        allowFuture: true,
+        minYear: 1900,
+      });
+      if (!admDateCheck.valid) {
+        throw new Error(admDateCheck.error);
+      }
+      const normalizedAdmissionDate = admDateCheck.value || this.getLocalTodayDate();
+
+      const dobCheck = this.parseAndValidateDate(data.date_of_birth, {
+        fieldLabel: 'date_of_birth',
+        allowFuture: false,
+        minYear: 1900,
+        maxDateYMD: normalizedAdmissionDate,
+      });
+      if (!dobCheck.valid) {
+        throw new Error(dobCheck.error);
+      }
+      const normalizedDob = dobCheck.value || null;
+
+      let normalizedRollNumber = null;
+      if (data.roll_number !== undefined && data.roll_number !== null && String(data.roll_number).trim() !== '') {
+        const rollCheck = this.validateRollNumberFormat(data.roll_number);
+        if (!rollCheck.valid) {
+          throw new Error(rollCheck.error);
+        }
+        normalizedRollNumber = rollCheck.value;
+
+        let dupRollSql = `SELECT id FROM student_master WHERE school_id = ? AND class = ? AND TRIM(LEADING '0' FROM LOWER(TRIM(roll_number))) = LOWER(?) AND status = 1`;
+        const dupRollParams = [schoolId, classId, normalizedRollNumber];
+        if (sectionId) {
+          dupRollSql += ` AND section = ?`;
+          dupRollParams.push(sectionId);
+        }
+        if (academicYear) {
+          dupRollSql += ` AND academic_year = ?`;
+          dupRollParams.push(academicYear);
+        }
+        if (branchId) {
+          dupRollSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          dupRollParams.push(branchId);
+        }
+        dupRollSql += ` LIMIT 1`;
+        const [dupRollRows] = await connection.query(dupRollSql, dupRollParams);
+        if (dupRollRows.length > 0) {
+          throw new Error(`Roll number "${normalizedRollNumber}" already exists in the selected class and section.`);
+        }
+      }
 
       const trimmedEmail =
         data.email_address && String(data.email_address).trim() ? String(data.email_address).trim() : null;
@@ -865,14 +1048,14 @@ class StudentCsvModel {
         branchId,
         academicYear,
         data.admission_number,
-        data.admission_date,
-        data.roll_number,
+        normalizedAdmissionDate,
+        normalizedRollNumber,
         data.first_name,
         data.last_name,
         classId,
         sectionId,
         genderId,
-        data.date_of_birth,
+        normalizedDob,
         studentHashedPassword,
         trimmedPhone,
         trimmedEmail,
@@ -1037,6 +1220,7 @@ class StudentCsvModel {
     const seenAdmissions = new Set();
     const seenEmails = new Set();
     const seenPhones = new Set();
+    const seenRollKeys = new Set();
     const insertedIds = [];
     const failedRecords = [];
 
@@ -1069,6 +1253,38 @@ class StudentCsvModel {
         }
         if (!row.password) {
           reasons.push('Password (password) is required.');
+        }
+
+        const rawAdmDateInput = row._flatRow?.admission_date || row.admission_date;
+        const admDateCheck = this.parseAndValidateDate(rawAdmDateInput, {
+          fieldLabel: 'admission_date',
+          allowFuture: true,
+          minYear: 1900,
+        });
+        if (!admDateCheck.valid) {
+          reasons.push(admDateCheck.error);
+        } else if (admDateCheck.value) {
+          row.admission_date = admDateCheck.value;
+        }
+
+        const rawDobInput = row._flatRow?.date_of_birth || row._flatRow?.dob || row.date_of_birth;
+        const dobCheck = this.parseAndValidateDate(rawDobInput, {
+          fieldLabel: 'date_of_birth',
+          allowFuture: false,
+          minYear: 1900,
+          maxDateYMD: admDateCheck.valid ? admDateCheck.value : null,
+        });
+        if (!dobCheck.valid) {
+          reasons.push(dobCheck.error);
+        } else if (dobCheck.value) {
+          row.date_of_birth = dobCheck.value;
+        }
+
+        const rollCheck = this.validateRollNumberFormat(row.roll_number);
+        if (!rollCheck.valid) {
+          reasons.push(rollCheck.error);
+        } else if (rollCheck.value) {
+          row.roll_number = rollCheck.value;
         }
 
         const lowerAdm = row.admission_number ? String(row.admission_number).trim().toLowerCase() : '';
@@ -1104,20 +1320,51 @@ class StudentCsvModel {
         }
 
         // Validate all master table lookups and address fields so all errors are collected on the first upload
+        let resolvedYearId = null;
         if (row.academic_year) {
-          await tryResolve(() =>
+          resolvedYearId = await tryResolve(() =>
             this.resolveAcademicYearId(connection, schoolId, resolvedBranchId, row.academic_year)
           );
         }
+        let resolvedClassId = null;
         if (row.class_id) {
-          await tryResolve(() =>
+          resolvedClassId = await tryResolve(() =>
             this.resolveMasterValue(connection, 'class_master', 'class_name', row.class_id, schoolId, 'id', 'class_id')
           );
         }
+        let resolvedSectionId = null;
         if (row.section_id) {
-          await tryResolve(() =>
-            this.resolveMasterValue(connection, 'section_master', 'section_name', row.section_id, schoolId, 'id', 'section_id')
+          resolvedSectionId = await tryResolve(() =>
+            this.resolveSectionId(connection, schoolId, resolvedClassId, row.section_id)
           );
+        }
+
+        if (rollCheck.valid && rollCheck.value && resolvedClassId) {
+          const rollKey = `${resolvedBranchId || 0}_${resolvedYearId || 0}_${resolvedClassId}_${resolvedSectionId || 0}_${rollCheck.value}`;
+          if (seenRollKeys.has(rollKey)) {
+            reasons.push(`Duplicate roll number "${rollCheck.value}" in uploaded file for the same class and section.`);
+          } else {
+            seenRollKeys.add(rollKey);
+            let dupRollSql = `SELECT id FROM student_master WHERE school_id = ? AND class = ? AND TRIM(LEADING '0' FROM LOWER(TRIM(roll_number))) = LOWER(?) AND status = 1`;
+            const dupRollParams = [schoolId, resolvedClassId, rollCheck.value];
+            if (resolvedSectionId) {
+              dupRollSql += ` AND section = ?`;
+              dupRollParams.push(resolvedSectionId);
+            }
+            if (resolvedYearId) {
+              dupRollSql += ` AND academic_year = ?`;
+              dupRollParams.push(resolvedYearId);
+            }
+            if (resolvedBranchId) {
+              dupRollSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+              dupRollParams.push(resolvedBranchId);
+            }
+            dupRollSql += ` LIMIT 1`;
+            const [dupRollRows] = await connection.query(dupRollSql, dupRollParams);
+            if (dupRollRows.length > 0) {
+              reasons.push(`Roll number "${rollCheck.value}" already exists in the selected class and section.`);
+            }
+          }
         }
         if (row.gender) {
           await tryResolve(() =>

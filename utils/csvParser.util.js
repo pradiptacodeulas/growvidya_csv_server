@@ -9,26 +9,71 @@ function normalizeHeader(header) {
     .replace(/^_+|_+$/g, '');
 }
 
+function isValidCalendarYMD(year, month, day) {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 1900 ||
+    year > 9999 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1
+  ) {
+    return false;
+  }
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= maxDays;
+}
+
 function formatCellValue(val) {
   if (val === undefined || val === null) return '';
   if (val instanceof Date && !isNaN(val.getTime())) {
-    const year = val.getFullYear();
-    const month = String(val.getMonth() + 1).padStart(2, '0');
-    const day = String(val.getDate()).padStart(2, '0');
+    // Compensate for SheetJS 1899 LMT timezone offset (e.g. 23:59:50 previous day in IST)
+    const adjusted = new Date(val.getTime() + 12 * 60 * 60 * 1000);
+    const year = adjusted.getFullYear();
+    const month = String(adjusted.getMonth() + 1).padStart(2, '0');
+    const day = String(adjusted.getDate()).padStart(2, '0');
     return `${year}-${month}-${day}`;
   }
   return String(val).trim();
 }
 
 function formatDateValue(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'number' && val > 1000 && val < 2958466 && xlsx.SSF && xlsx.SSF.parse_date_code) {
+    const parsed = xlsx.SSF.parse_date_code(val);
+    if (parsed && isValidCalendarYMD(parsed.y, parsed.m, parsed.d)) {
+      return `${String(parsed.y).padStart(4, '0')}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+    }
+  }
   const str = formatCellValue(val);
   if (!str) return null;
+  if (/^\d{4,6}$/.test(str) && Number(str) > 10000 && Number(str) < 100000 && xlsx.SSF && xlsx.SSF.parse_date_code) {
+    const parsed = xlsx.SSF.parse_date_code(Number(str));
+    if (parsed && isValidCalendarYMD(parsed.y, parsed.m, parsed.d)) {
+      return `${String(parsed.y).padStart(4, '0')}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+    }
+  }
   const dmy = str.match(/^(\d{1,2})[\-/](\d{1,2})[\-/](\d{4})$/);
   if (dmy) {
+    const day = Number(dmy[1]);
+    const month = Number(dmy[2]);
+    const year = Number(dmy[3]);
+    if (!isValidCalendarYMD(year, month, day)) {
+      return str; // Preserve raw invalid string so validation reports the exact invalid input
+    }
     return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
   }
-  const ymd = str.match(/^(\d{4})[\-/](\d{1,2})[\-/](\d{1,2})/);
+  const ymd = str.match(/^(\d{4})[\-/](\d{1,2})[\-/](\d{1,2})$/);
   if (ymd) {
+    const year = Number(ymd[1]);
+    const month = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    if (!isValidCalendarYMD(year, month, day)) {
+      return str;
+    }
     return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
   }
   return str;
@@ -48,7 +93,9 @@ function toFlag(val) {
 function parseExcelBuffer(buffer) {
   if (!buffer) return [];
 
-  const workbook = xlsx.read(buffer, { type: 'buffer', cellDates: true });
+  // Keep raw numbers/strings (cellDates: false, raw: true) so DD/MM/YYYY strings are not
+  // misinterpreted as US MM/DD/YYYY and Excel serial dates do not suffer from 1899 LMT timezone shift.
+  const workbook = xlsx.read(buffer, { type: 'buffer', cellDates: false, raw: true });
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];
 
@@ -57,6 +104,7 @@ function parseExcelBuffer(buffer) {
     header: 1,
     defval: '',
     blankrows: false,
+    raw: true,
   });
 
   if (!rawMatrix || rawMatrix.length < 2) {
