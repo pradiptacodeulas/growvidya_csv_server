@@ -165,8 +165,8 @@ function parseExcelBuffer(buffer) {
       roll_number: raw.roll_number || raw.roll_no || null,
       first_name: raw.first_name || null,
       last_name: raw.last_name || null,
-      class_id: raw.class_id || raw.class || raw.class_student || null,
-      section_id: raw.section_id || raw.section || raw.section_student || null,
+      class_id: raw.class || raw.class_id || raw.class_student || null,
+      section_id: raw.section || raw.section_id || raw.section_student || null,
       gender: raw.gender || raw.gender_id || null,
       date_of_birth: formatDateValue(raw.date_of_birth || raw.dob),
       password: raw.password || null,
@@ -309,7 +309,7 @@ function generateFailedRecordsCsvBuffer(failedRecords = [], dynamicHeaders = [])
       if (col === 'branch_name') {
         return escapeCsvCell(flat.branch_name ?? flat.branch_id ?? flat.branch ?? '');
       }
-      return escapeCsvCell(flat[col] ?? '');
+      return escapeCsvCell(flat[col] ?? flat[`${col}_id`] ?? '');
     });
     lines.push([escapeCsvCell(item.failure_reason || ''), ...rowCells].join(','));
   }

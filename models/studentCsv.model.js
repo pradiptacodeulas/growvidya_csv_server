@@ -44,14 +44,13 @@ class StudentCsvModel {
     const [prevSchoolCols] = await pool.query('SHOW COLUMNS FROM previous_school_address');
 
     const headers = ['failure_reason'];
+    const stripIdSuffix = (fieldName) => String(fieldName || '').replace(/_id$/i, '');
 
     // 1. student_master columns
     for (const c of studentCols) {
       if (excludedColumns.has(c.Field)) continue;
       if (c.Field === 'branch_id') headers.push('branch_name');
-      else if (c.Field === 'class') headers.push('class_id');
-      else if (c.Field === 'section') headers.push('section_id');
-      else headers.push(c.Field);
+      else headers.push(stripIdSuffix(c.Field));
     }
 
     // 2. Father & Mother columns from parent_master + parent_master_address
@@ -60,13 +59,13 @@ class StudentCsvModel {
         if (excludedColumns.has(c.Field) || c.Field === 'branch_id' || c.Field === 'password' || c.Field === 'status' || c.Field === 'relation') {
           continue;
         }
-        headers.push(`${prefix}_${c.Field}`);
+        headers.push(`${prefix}_${stripIdSuffix(c.Field)}`);
       }
       for (const c of parentAddrCols) {
         if (excludedColumns.has(c.Field) || c.Field === 'branch_id') continue;
         if (c.Field === 'address1') headers.push(`${prefix}_address_1`);
         else if (c.Field === 'address2') headers.push(`${prefix}_address_2`);
-        else headers.push(`${prefix}_${c.Field}`);
+        else headers.push(`${prefix}_${stripIdSuffix(c.Field)}`);
       }
     }
 
@@ -76,7 +75,7 @@ class StudentCsvModel {
       if (excludedColumns.has(c.Field) || c.Field === 'branch_id' || c.Field === 'password' || c.Field === 'status') {
         continue;
       }
-      headers.push(`other_guardian_${c.Field}`);
+      headers.push(`other_guardian_${stripIdSuffix(c.Field)}`);
     }
 
     // 4. Current & Permanent Address columns from student_address
@@ -89,28 +88,28 @@ class StudentCsvModel {
         }
         if (c.Field === 'address1') headers.push(`${prefix}_address_1`);
         else if (c.Field === 'address2') headers.push(`${prefix}_address_2`);
-        else headers.push(`${prefix}_${c.Field}`);
+        else headers.push(`${prefix}_${stripIdSuffix(c.Field)}`);
       }
     }
 
     // 5. Transport columns from student_transport
     for (const c of transportCols) {
       if (excludedColumns.has(c.Field) || c.Field === 'branch_id' || c.Field === 'status') continue;
-      headers.push(c.Field);
+      headers.push(stripIdSuffix(c.Field));
     }
 
     // 6. Hostel columns from student_hostel
     for (const c of hostelCols) {
       if (excludedColumns.has(c.Field) || c.Field === 'branch_id' || c.Field === 'academic_year' || c.Field === 'status') continue;
       if (c.Field === 'room_number') headers.push('hostel_room');
-      else headers.push(c.Field);
+      else headers.push(stripIdSuffix(c.Field));
     }
 
     // 7. Medical History columns from student_medical_history
     for (const c of medicalCols) {
       if (excludedColumns.has(c.Field) || c.Field === 'branch_id' || c.Field === 'status') continue;
       if (c.Field === 'description') headers.push('medical_description');
-      else headers.push(c.Field);
+      else headers.push(stripIdSuffix(c.Field));
     }
 
     // 8. Previous School columns from previous_school_address
@@ -119,7 +118,7 @@ class StudentCsvModel {
       if (c.Field === 'school_name') headers.push('previous_school_name');
       else if (c.Field === 'address1') headers.push('prev_school_address_1');
       else if (c.Field === 'address2') headers.push('prev_school_address_2');
-      else headers.push(`prev_school_${c.Field}`);
+      else headers.push(`prev_school_${stripIdSuffix(c.Field)}`);
     }
 
     return Array.from(new Set(headers));
@@ -524,10 +523,10 @@ class StudentCsvModel {
       if (rows && rows.length > 0) {
         return Number(rows[0].id);
       }
-      throw new Error(`Invalid section_id: "${trimmed}" does not exist for the selected class.`);
+      throw new Error(`Invalid section: "${trimmed}" does not exist for the selected class.`);
     }
 
-    return await this.resolveMasterValue(connection, 'section_master', 'section_name', value, schoolId, 'id', 'section_id');
+    return await this.resolveMasterValue(connection, 'section_master', 'section_name', value, schoolId, 'id', 'section');
   }
 
   static getLocalTodayDate() {
@@ -1029,10 +1028,17 @@ class StudentCsvModel {
         }
       }
 
-      if (!data.password || !String(data.password).trim()) {
-        throw new Error('Password (password) is required.');
+      let defaultPlainPassword = null;
+      if (data.password && String(data.password).trim()) {
+        defaultPlainPassword = String(data.password).trim();
+      } else if (normalizedDob) {
+        defaultPlainPassword = normalizedDob;
+      } else if (trimmedPhone) {
+        defaultPlainPassword = trimmedPhone;
       }
-      const studentHashedPassword = await bcrypt.hash(String(data.password).trim(), 10);
+      const studentHashedPassword = defaultPlainPassword
+        ? await bcrypt.hash(defaultPlainPassword, 10)
+        : null;
 
       const sql = `
         INSERT INTO student_master (
@@ -1246,13 +1252,10 @@ class StudentCsvModel {
           reasons.push('First name (first_name) is required.');
         }
         if (!row.class_id) {
-          reasons.push('Class (class_id) is required.');
+          reasons.push('Class (class) is required.');
         }
         if (!row.academic_year) {
           reasons.push('Academic year (academic_year) is required.');
-        }
-        if (!row.password) {
-          reasons.push('Password (password) is required.');
         }
 
         const rawAdmDateInput = row._flatRow?.admission_date || row.admission_date;
@@ -1329,7 +1332,7 @@ class StudentCsvModel {
         let resolvedClassId = null;
         if (row.class_id) {
           resolvedClassId = await tryResolve(() =>
-            this.resolveMasterValue(connection, 'class_master', 'class_name', row.class_id, schoolId, 'id', 'class_id')
+            this.resolveMasterValue(connection, 'class_master', 'class_name', row.class_id, schoolId, 'id', 'class')
           );
         }
         let resolvedSectionId = null;
