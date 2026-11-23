@@ -657,7 +657,7 @@ class StudentCsvModel {
     if (emails.length > 0) {
       const [emailRows] = await pool.query(
         `SELECT LOWER(TRIM(email_address)) AS email FROM student_master 
-         WHERE school_id = ? AND status != 4 AND LOWER(TRIM(email_address)) IN (?)`,
+         WHERE school_id = ? AND status != 4 AND email_address IS NOT NULL AND TRIM(email_address) != '' AND LOWER(TRIM(email_address)) IN (?)`,
         [schoolId, emails]
       );
       for (const r of emailRows) {
