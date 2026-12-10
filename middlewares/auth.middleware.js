@@ -3,8 +3,9 @@ const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
 
 /**
- * Option 1: Shared Secret JWT Authentication Middleware
- * Validates JWT token issued by growvidya_server via Bearer header, token header, query param, or session cookies.
+ * Shared-Secret JWT Authentication Middleware for Bulk CSV Server.
+ * Strictly allows ONLY active School Admin / Staff portal sessions (`AdminPortal`)
+ * and rejects Student, Parent, Teacher, SaaS Admin, or non-session tokens.
  */
 async function authMiddleware(req, res, next) {
   try {
@@ -20,18 +21,18 @@ async function authMiddleware(req, res, next) {
         token = trimmed;
       }
     }
-    // 2. Check custom token headers or query parameter
+    // 2. Check custom token headers or read-only query parameter (for file downloads)
     else if (req.headers['x-access-token'] || req.headers.token) {
       token = String(req.headers['x-access-token'] || req.headers.token).trim();
-    } else if (req.query?.token) {
+    } else if (req.query?.token && (req.method === 'GET' || req.method === 'HEAD')) {
       token = String(req.query.token).trim();
     }
-    // 3. Check cookies from GrowVidya client
+    // 3. Check Admin cookies from GrowVidya client
     else if (req.cookies || req.signedCookies) {
       const getCookie = (name) => (name ? req.cookies?.[name] || req.signedCookies?.[name] : null);
       token =
-        getCookie(process.env.COOKIE_NAME) ||
         getCookie('growvidya_admin_session') ||
+        getCookie(process.env.COOKIE_NAME) ||
         getCookie('token') ||
         getCookie('session_token') ||
         null;
@@ -53,8 +54,26 @@ async function authMiddleware(req, res, next) {
       decoded = null;
     }
 
-    if (!decoded) {
+    // Reject invalid tokens or non-session tokens (password_reset, handover, email_verified)
+    if (!decoded || decoded.purpose || decoded.type === 'onboarding_handover') {
       return ApiResponse.error(res, 'Invalid or expired authentication token.', null, 401);
+    }
+
+    // Strictly enforce School Admin/Staff portal — block Student, Parent, Teacher, SaaS Admin, Device JWTs
+    const portalType = String(decoded.portalType || '');
+    const roleLower = String(decoded.roleName || decoded.role_name || decoded.role || '').toLowerCase();
+    const isNonAdminPortal =
+      ['StudentPortal', 'ParentPortal', 'TeacherPortal', 'SaaSAdminPortal', 'AttendanceDevice'].includes(portalType) ||
+      ['student', 'parent', 'teacher'].includes(roleLower) ||
+      Boolean(decoded.studentId || decoded.parentId || decoded.teacherId);
+
+    if (isNonAdminPortal) {
+      return ApiResponse.error(
+        res,
+        'Forbidden. Bulk CSV import/export requires School Administrator credentials.',
+        null,
+        403
+      );
     }
 
     req.user = decoded;
@@ -71,8 +90,8 @@ async function authMiddleware(req, res, next) {
       req.user.userId = req.user.id;
     }
 
-    if (!req.user.schoolId) {
-      return ApiResponse.error(res, 'School context required in authentication token.', null, 401);
+    if (!req.user.schoolId || !req.user.id) {
+      return ApiResponse.error(res, 'School and administrator user context required in authentication token.', null, 401);
     }
 
     // Verify school exists and is active in database
@@ -92,10 +111,81 @@ async function authMiddleware(req, res, next) {
       );
     }
 
+    // Verify admin user record is active in database and load live admin_type / role / branch
+    const [userRows] = await pool.query(
+      'SELECT id, school_id, branch_id, role, admin_type, status FROM user_master WHERE id = ? AND school_id = ? LIMIT 1',
+      [req.user.id, req.user.schoolId]
+    );
+    if (userRows.length === 0 || Number(userRows[0].status) !== 1) {
+      return ApiResponse.error(
+        res,
+        'Your administrator account is inactive or not found.',
+        null,
+        403
+      );
+    }
+
+    const dbUser = userRows[0];
+    req.user.adminType = Number(dbUser.admin_type);
+    req.user.admin_type = Number(dbUser.admin_type);
+    req.user.isSuperAdmin = Number(dbUser.admin_type) === 1;
+    req.user.roleId = Number(dbUser.role) || null;
+    if (!req.user.isSuperAdmin) {
+      req.user.branchId = dbUser.branch_id || null;
+      req.user.branch_id = dbUser.branch_id || null;
+    }
+
     return next();
   } catch (error) {
     return next(error);
   }
 }
+
+/**
+ * RBAC permission middleware for CSV bulk endpoints.
+ * School Super Admins (admin_type = 1) pass automatically; Staff roles must have the
+ * required module permission in the `permission` table.
+ */
+function requireCsvPermission(moduleKey, action = 'add') {
+  const columnMap = {
+    view: 'view_access',
+    add: 'add_access',
+    edit: 'edit_access',
+    delete: 'delete_access',
+  };
+  const permColumn = columnMap[String(action).toLowerCase()] || 'add_access';
+
+  return async (req, res, next) => {
+    try {
+      if (!req.user) {
+        return ApiResponse.error(res, 'Unauthorized access.', null, 401);
+      }
+      if (req.user.isSuperAdmin || Number(req.user.adminType) === 1) {
+        return next();
+      }
+      const roleId = Number(req.user.roleId || req.user.role_id);
+      if (!roleId) {
+        return ApiResponse.error(res, `Forbidden. No role assigned for ${moduleKey}.`, null, 403);
+      }
+      const [rows] = await pool.query(
+        `SELECT ${permColumn} AS allowed FROM permission WHERE role_id = ? AND module = ? LIMIT 1`,
+        [roleId, moduleKey]
+      );
+      if (!rows.length || !Number(rows[0].allowed)) {
+        return ApiResponse.error(
+          res,
+          `Forbidden. You do not have permission to ${action} in ${moduleKey}.`,
+          null,
+          403
+        );
+      }
+      return next();
+    } catch (error) {
+      return next(error);
+    }
+  };
+}
+
+authMiddleware.requireCsvPermission = requireCsvPermission;
 
 module.exports = authMiddleware;
