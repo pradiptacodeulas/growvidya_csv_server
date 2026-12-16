@@ -1223,6 +1223,74 @@ class StudentCsvModel {
 
       const studentId = result.insertId;
 
+      // Auto-allocate matching active published fee structures for newly CSV-imported active students
+      if (studentId && classId) {
+        try {
+          let effectiveYearId = academicYear ? Number(academicYear) || null : null;
+          if (!effectiveYearId) {
+            const [yrRows] = await connection.query(
+              `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1 ORDER BY id DESC LIMIT 1`,
+              [schoolId]
+            );
+            effectiveYearId = yrRows?.[0]?.id ? Number(yrRows[0].id) : null;
+          }
+
+          let fsSql = `
+            SELECT id, branch_id, class_id, section_id, academic_year_id, allow_partial_payment
+            FROM fee_structures
+            WHERE school_id = ? AND status = 1 AND is_published = 1
+          `;
+          const fsParams = [schoolId];
+          if (branchId) {
+            fsSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+            fsParams.push(Number(branchId));
+          }
+          if (effectiveYearId) {
+            fsSql += ` AND (academic_year_id = ? OR academic_year_id IS NULL)`;
+            fsParams.push(effectiveYearId);
+          }
+
+          const [matchingStructures] = await connection.query(fsSql, fsParams);
+          const cleanClassStr = String(classId).trim();
+          const cleanSecStr = sectionId ? String(sectionId).trim() : '';
+
+          for (const fs of matchingStructures || []) {
+            const classTokens = String(fs.class_id || '').split(',').map((c) => c.trim()).filter(Boolean);
+            if (!classTokens.includes(cleanClassStr)) continue;
+
+            const secTokens = String(fs.section_id || '').split(',').map((s) => s.trim()).filter(Boolean);
+            if (secTokens.length > 0 && (!cleanSecStr || !secTokens.includes(cleanSecStr))) continue;
+
+            const targetYearId = fs.academic_year_id ? Number(fs.academic_year_id) : effectiveYearId;
+            const [existingAlloc] = await connection.query(
+              `SELECT id FROM student_fee_allocations
+               WHERE school_id = ? AND student_id = ? AND fee_structure_id = ?
+                 AND (academic_year_id = ? OR (? IS NULL AND academic_year_id IS NULL))
+               LIMIT 1`,
+              [schoolId, studentId, fs.id, targetYearId, targetYearId]
+            );
+            if (!existingAlloc || existingAlloc.length === 0) {
+              await connection.query(
+                `INSERT INTO student_fee_allocations (
+                   school_id, branch_id, student_id, fee_structure_id, academic_year_id,
+                   assigned_date, status, allow_partial_payment, created_at
+                 ) VALUES (?, ?, ?, ?, ?, CURDATE(), 1, ?, NOW())`,
+                [
+                  schoolId,
+                  branchId ? Number(branchId) : (fs.branch_id ? Number(fs.branch_id) : null),
+                  studentId,
+                  fs.id,
+                  targetYearId,
+                  Number(fs.allow_partial_payment) === 1 ? 1 : 0,
+                ]
+              );
+            }
+          }
+        } catch (feeCsvErr) {
+          console.warn('[StudentCsvModel] Auto fee allocation warning:', feeCsvErr.message);
+        }
+      }
+
       if (data.transport_required === '1' && data.transport_info && data.transport_info.route) {
         const routeId = await this.resolveMasterValue(
           connection,
