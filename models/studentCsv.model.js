@@ -35,8 +35,7 @@ class StudentCsvModel {
     ]);
 
     const [studentCols] = await pool.query('SHOW COLUMNS FROM student_master');
-    const [parentCols] = await pool.query('SHOW COLUMNS FROM parent_master');
-    const [parentAddrCols] = await pool.query('SHOW COLUMNS FROM parent_master_address');
+    const [parentCols] = await pool.query('SHOW COLUMNS FROM parent_info');
     const [studentAddrCols] = await pool.query('SHOW COLUMNS FROM student_address');
     const [transportCols] = await pool.query('SHOW COLUMNS FROM student_transport');
     const [hostelCols] = await pool.query('SHOW COLUMNS FROM student_hostel');
@@ -53,9 +52,13 @@ class StudentCsvModel {
       else headers.push(stripIdSuffix(c.Field));
     }
 
-    // 2. Father & Mother columns from parent_master + parent_master_address
+    // 2. Father & Mother columns from parent_info (profile + inline address columns)
+    const parentAddressFields = new Set(['address1', 'address2', 'country', 'state', 'city', 'postal_code']);
+    const parentProfileCols = parentCols.filter((c) => !parentAddressFields.has(c.Field));
+    const parentAddrCols = parentCols.filter((c) => parentAddressFields.has(c.Field));
+
     for (const prefix of ['father', 'mother']) {
-      for (const c of parentCols) {
+      for (const c of parentProfileCols) {
         if (excludedColumns.has(c.Field) || c.Field === 'branch_id' || c.Field === 'password' || c.Field === 'status' || c.Field === 'relation') {
           continue;
         }
@@ -69,9 +72,9 @@ class StudentCsvModel {
       }
     }
 
-    // 3. Guardian columns from parent_master
+    // 3. Guardian columns from parent_info
     headers.push('guardian_relation');
-    for (const c of parentCols) {
+    for (const c of parentProfileCols) {
       if (excludedColumns.has(c.Field) || c.Field === 'branch_id' || c.Field === 'password' || c.Field === 'status') {
         continue;
       }
@@ -684,319 +687,246 @@ class StudentCsvModel {
   }
 
   /**
-   * Sync Father, Mother, and Guardian records into parent_master, parent_master_address,
-   * and student_to_parent (matching StudentModel.syncParents in growvidya_server).
+   * Resolve or create the single global credential row in `parent_master` for `email`.
+   * New rows are ALWAYS inserted with `password = NULL` (parent sets password on first Email OTP login).
+   */
+  static async resolveOrCreateGlobalParentAccount(connection, email) {
+    const cleanEmail = email && String(email).trim() ? String(email).trim().toLowerCase() : null;
+    if (!cleanEmail) return null;
+
+    const [existing] = await connection.execute(
+      `SELECT id FROM parent_master WHERE LOWER(TRIM(email)) = ? LIMIT 1`,
+      [cleanEmail]
+    );
+    if (existing && existing.length > 0) {
+      return Number(existing[0].id);
+    }
+
+    try {
+      const [ins] = await connection.execute(
+        `INSERT INTO parent_master (email, password, created_at) VALUES (?, NULL, NOW())`,
+        [cleanEmail]
+      );
+      return Number(ins.insertId);
+    } catch (err) {
+      if (err && (err.code === 'ER_DUP_ENTRY' || err.errno === 1062)) {
+        const [retry] = await connection.execute(
+          `SELECT id FROM parent_master WHERE LOWER(TRIM(email)) = ? LIMIT 1`,
+          [cleanEmail]
+        );
+        if (retry && retry.length > 0) return Number(retry[0].id);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Sync Father, Mother, and Guardian records into `parent_info` (with inline address columns),
+   * global `parent_master` (password = NULL on creation), and `student_to_parent`
+   * (matching StudentModel.syncParents in growvidya_server).
    */
   static async syncParents(connection, studentId, schoolId, branchId, data) {
     let fatherId = null;
     let motherId = null;
     let guardianId = null;
 
-    // 1. Father
-    const fInfo = data.father_info || {};
-    const fFirst =
-      fInfo.father_first_name && String(fInfo.father_first_name).trim()
-        ? String(fInfo.father_first_name).trim()
+    const normalizedBranchId = branchId ? Number(branchId) : null;
+
+    const cleanStr = (val) => (val && String(val).trim() ? String(val).trim() : null);
+
+    const syncRoleProfile = async ({
+      parentType,
+      relationLabel,
+      firstName,
+      lastName,
+      phone,
+      email,
+      occupation,
+      countryName = null,
+      stateName = null,
+      cityName = null,
+      postalCode = null,
+      address1 = null,
+      address2 = null,
+    }) => {
+      if (!firstName && !phone && !email) return null;
+
+      const cleanEmail = email ? email.toLowerCase() : null;
+      const resolvedCountry = countryName
+        ? await this.resolveMasterValue(connection, 'countries', 'name', countryName)
         : null;
-    const fLast =
-      fInfo.father_last_name && String(fInfo.father_last_name).trim()
-        ? String(fInfo.father_last_name).trim()
+      const resolvedState = stateName
+        ? await this.resolveMasterValue(connection, 'states', 'state', stateName, null, 'id_state')
         : null;
-    const fPhone =
-      fInfo.father_phone && String(fInfo.father_phone).trim()
-        ? String(fInfo.father_phone).trim()
-        : null;
-    const fEmail =
-      fInfo.father_email && String(fInfo.father_email).trim()
-        ? String(fInfo.father_email).trim()
-        : null;
-    const fOcc =
-      fInfo.father_occupation && String(fInfo.father_occupation).trim()
-        ? String(fInfo.father_occupation).trim()
+      const resolvedCity = cityName
+        ? await this.resolveMasterValue(connection, 'cities', 'name', cityName)
         : null;
 
-    if (fFirst || fPhone || fEmail) {
-      let existingFather = null;
-      if (fPhone || fEmail) {
+      // Scope lookup strictly per (school_id, branch_id, parent_type) on parent_info
+      let existingRow = null;
+      if (phone || cleanEmail) {
         const [match] = await connection.execute(
-          `SELECT id, phone, email, password FROM parent_master
+          `SELECT id, parent_id, email FROM parent_info
            WHERE school_id = ?
+             AND (branch_id <=> ?)
+             AND parent_type = ?
              AND status != 4
              AND (
                (? IS NOT NULL AND TRIM(phone) = ?)
                OR (? IS NOT NULL AND LOWER(TRIM(email)) = LOWER(?))
              )
            LIMIT 1`,
-          [schoolId, fPhone, fPhone, fEmail, fEmail]
+          [schoolId, normalizedBranchId, parentType, phone, phone, cleanEmail, cleanEmail]
         );
         if (match && match.length > 0) {
-          existingFather = match[0];
+          existingRow = match[0];
         }
       }
 
-      if (existingFather) {
-        fatherId = existingFather.id;
-        const effectiveFatherPhone =
-          fPhone ||
-          (existingFather.phone && String(existingFather.phone).trim()
-            ? String(existingFather.phone).trim()
-            : null);
-        const existingHasPassword = Boolean(
-          existingFather.password && String(existingFather.password).trim()
-        );
-        const fatherHashedPassword =
-          !existingHasPassword && effectiveFatherPhone
-            ? await bcrypt.hash(effectiveFatherPhone, 10)
-            : null;
+      if (existingRow) {
+        const existingEmail = existingRow.email ? String(existingRow.email).trim().toLowerCase() : null;
+        const effectiveEmail = cleanEmail || existingEmail;
+        let nextParentAccountId = existingRow.parent_id ? Number(existingRow.parent_id) : null;
+        if (effectiveEmail && (effectiveEmail !== existingEmail || !nextParentAccountId)) {
+          nextParentAccountId = await this.resolveOrCreateGlobalParentAccount(connection, effectiveEmail);
+        }
 
         await connection.execute(
-          `UPDATE parent_master
-           SET first_name = COALESCE(?, first_name),
+          `UPDATE parent_info
+           SET parent_id = COALESCE(?, parent_id),
+               first_name = COALESCE(?, first_name),
                last_name = COALESCE(?, last_name),
                phone = COALESCE(?, phone),
                email = COALESCE(?, email),
                occupation = COALESCE(?, occupation),
-               password = COALESCE(NULLIF(TRIM(password), ''), ?)
+               relation = COALESCE(?, relation),
+               country = COALESCE(?, country),
+               state = COALESCE(?, state),
+               city = COALESCE(?, city),
+               postal_code = COALESCE(?, postal_code),
+               address1 = COALESCE(?, address1),
+               address2 = COALESCE(?, address2)
            WHERE id = ? AND school_id = ?`,
-          [fFirst, fLast, fPhone, fEmail, fOcc, fatherHashedPassword, fatherId, schoolId]
-        );
-      } else {
-        const fatherHashedPassword = fPhone ? await bcrypt.hash(fPhone, 10) : null;
-        const [fRes] = await connection.execute(
-          `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'Father', 1, NULL, ?, 1, NOW())`,
-          [schoolId, branchId, fFirst, fLast, fPhone, fEmail, fOcc, fatherHashedPassword]
-        );
-        fatherId = fRes.insertId;
-
-        const fCountry = await this.resolveMasterValue(connection, 'countries', 'name', fInfo.father_country);
-        const fState = await this.resolveMasterValue(connection, 'states', 'state', fInfo.father_state, null, 'id_state');
-        const fCity = await this.resolveMasterValue(connection, 'cities', 'name', fInfo.father_city);
-
-        await connection.execute(
-          `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
-           VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NOW())`,
           [
+            nextParentAccountId,
+            firstName,
+            lastName,
+            phone,
+            cleanEmail,
+            occupation,
+            relationLabel,
+            resolvedCountry,
+            resolvedState,
+            resolvedCity,
+            cleanStr(postalCode),
+            cleanStr(address1),
+            cleanStr(address2),
+            existingRow.id,
             schoolId,
-            branchId,
-            fatherId,
-            fCountry,
-            fState,
-            fCity,
-            fInfo.father_postal_code,
-            fInfo.father_address_1,
-            fInfo.father_address_2,
           ]
         );
+        return existingRow.id;
       }
-    }
+
+      const parentAccountId = await this.resolveOrCreateGlobalParentAccount(connection, cleanEmail);
+      const [insRes] = await connection.execute(
+        `INSERT INTO parent_info (
+           parent_id, school_id, branch_id, first_name, last_name, phone, email,
+           occupation, relation, parent_type, picture,
+           country, state, city, postal_code, address1, address2,
+           status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 1, NOW())`,
+        [
+          parentAccountId,
+          schoolId,
+          normalizedBranchId,
+          firstName,
+          lastName,
+          phone,
+          cleanEmail,
+          occupation,
+          relationLabel,
+          parentType,
+          resolvedCountry,
+          resolvedState,
+          resolvedCity,
+          cleanStr(postalCode),
+          cleanStr(address1),
+          cleanStr(address2),
+        ]
+      );
+      return insRes.insertId;
+    };
+
+    // 1. Father
+    const fInfo = data.father_info || {};
+    fatherId = await syncRoleProfile({
+      parentType: 1,
+      relationLabel: 'Father',
+      firstName: cleanStr(fInfo.father_first_name),
+      lastName: cleanStr(fInfo.father_last_name),
+      phone: cleanStr(fInfo.father_phone),
+      email: cleanStr(fInfo.father_email),
+      occupation: cleanStr(fInfo.father_occupation),
+      countryName: fInfo.father_country,
+      stateName: fInfo.father_state,
+      cityName: fInfo.father_city,
+      postalCode: fInfo.father_postal_code,
+      address1: fInfo.father_address_1,
+      address2: fInfo.father_address_2,
+    });
 
     // 2. Mother
     const mInfo = data.mother_info || {};
-    const mFirst =
-      mInfo.mother_first_name && String(mInfo.mother_first_name).trim()
-        ? String(mInfo.mother_first_name).trim()
-        : null;
-    const mLast =
-      mInfo.mother_last_name && String(mInfo.mother_last_name).trim()
-        ? String(mInfo.mother_last_name).trim()
-        : null;
-    const mPhone =
-      mInfo.mother_phone && String(mInfo.mother_phone).trim()
-        ? String(mInfo.mother_phone).trim()
-        : null;
-    const mEmail =
-      mInfo.mother_email && String(mInfo.mother_email).trim()
-        ? String(mInfo.mother_email).trim()
-        : null;
-    const mOcc =
-      mInfo.mother_occupation && String(mInfo.mother_occupation).trim()
-        ? String(mInfo.mother_occupation).trim()
-        : null;
-
-    if (mFirst || mPhone || mEmail) {
-      let existingMother = null;
-      if (mPhone || mEmail) {
-        const [match] = await connection.execute(
-          `SELECT id, phone, email, password FROM parent_master
-           WHERE school_id = ?
-             AND status != 4
-             AND (
-               (? IS NOT NULL AND TRIM(phone) = ?)
-               OR (? IS NOT NULL AND LOWER(TRIM(email)) = LOWER(?))
-             )
-           LIMIT 1`,
-          [schoolId, mPhone, mPhone, mEmail, mEmail]
-        );
-        if (match && match.length > 0) {
-          existingMother = match[0];
-        }
-      }
-
-      if (existingMother) {
-        motherId = existingMother.id;
-        const effectiveMotherPhone =
-          mPhone ||
-          (existingMother.phone && String(existingMother.phone).trim()
-            ? String(existingMother.phone).trim()
-            : null);
-        const existingHasPassword = Boolean(
-          existingMother.password && String(existingMother.password).trim()
-        );
-        const motherHashedPassword =
-          !existingHasPassword && effectiveMotherPhone
-            ? await bcrypt.hash(effectiveMotherPhone, 10)
-            : null;
-
-        await connection.execute(
-          `UPDATE parent_master
-           SET first_name = COALESCE(?, first_name),
-               last_name = COALESCE(?, last_name),
-               phone = COALESCE(?, phone),
-               email = COALESCE(?, email),
-               occupation = COALESCE(?, occupation),
-               password = COALESCE(NULLIF(TRIM(password), ''), ?)
-           WHERE id = ? AND school_id = ?`,
-          [mFirst, mLast, mPhone, mEmail, mOcc, motherHashedPassword, motherId, schoolId]
-        );
-      } else {
-        const motherHashedPassword = mPhone ? await bcrypt.hash(mPhone, 10) : null;
-        const [mRes] = await connection.execute(
-          `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'Mother', 2, NULL, ?, 1, NOW())`,
-          [schoolId, branchId, mFirst, mLast, mPhone, mEmail, mOcc, motherHashedPassword]
-        );
-        motherId = mRes.insertId;
-
-        const mCountry = await this.resolveMasterValue(connection, 'countries', 'name', mInfo.mother_country);
-        const mState = await this.resolveMasterValue(connection, 'states', 'state', mInfo.mother_state, null, 'id_state');
-        const mCity = await this.resolveMasterValue(connection, 'cities', 'name', mInfo.mother_city);
-
-        await connection.execute(
-          `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
-           VALUES (?, ?, ?, 2, ?, ?, ?, ?, ?, ?, NOW())`,
-          [
-            schoolId,
-            branchId,
-            motherId,
-            mCountry,
-            mState,
-            mCity,
-            mInfo.mother_postal_code,
-            mInfo.mother_address_1,
-            mInfo.mother_address_2,
-          ]
-        );
-      }
-    }
+    motherId = await syncRoleProfile({
+      parentType: 2,
+      relationLabel: 'Mother',
+      firstName: cleanStr(mInfo.mother_first_name),
+      lastName: cleanStr(mInfo.mother_last_name),
+      phone: cleanStr(mInfo.mother_phone),
+      email: cleanStr(mInfo.mother_email),
+      occupation: cleanStr(mInfo.mother_occupation),
+      countryName: mInfo.mother_country,
+      stateName: mInfo.mother_state,
+      cityName: mInfo.mother_city,
+      postalCode: mInfo.mother_postal_code,
+      address1: mInfo.mother_address_1,
+      address2: mInfo.mother_address_2,
+    });
 
     // 3. Guardian
     const gRel = data.guardian_relation ? String(data.guardian_relation).trim().toLowerCase() : null;
     const ogInfo = data.other_guardian_info || {};
-    const ogFirst =
-      ogInfo.first_name && String(ogInfo.first_name).trim()
-        ? String(ogInfo.first_name).trim()
-        : null;
-    const ogLast =
-      ogInfo.last_name && String(ogInfo.last_name).trim()
-        ? String(ogInfo.last_name).trim()
-        : null;
-    const ogPhone =
-      ogInfo.phone && String(ogInfo.phone).trim() ? String(ogInfo.phone).trim() : null;
-    const ogEmail =
-      ogInfo.email && String(ogInfo.email).trim() ? String(ogInfo.email).trim() : null;
-    const ogOcc =
-      ogInfo.occupation && String(ogInfo.occupation).trim()
-        ? String(ogInfo.occupation).trim()
-        : null;
-    const ogRel =
-      ogInfo.relation && String(ogInfo.relation).trim()
-        ? String(ogInfo.relation).trim()
-        : null;
+    const ogFirst = cleanStr(ogInfo.first_name);
+    const ogPhone = cleanStr(ogInfo.phone);
+    const ogEmail = cleanStr(ogInfo.email);
 
     if (gRel === '1' || gRel === 'father') {
       guardianId = fatherId;
     } else if (gRel === '2' || gRel === 'mother') {
       guardianId = motherId;
     } else if (gRel === '3' || gRel === 'other' || gRel === 'others' || ogFirst || ogPhone || ogEmail) {
-      if (ogFirst || ogPhone || ogEmail) {
-        let existingGuardian = null;
-        if (ogPhone || ogEmail) {
-          const [match] = await connection.execute(
-            `SELECT id, phone, email, password FROM parent_master
-             WHERE school_id = ?
-               AND status != 4
-               AND (
-                 (? IS NOT NULL AND TRIM(phone) = ?)
-                 OR (? IS NOT NULL AND LOWER(TRIM(email)) = LOWER(?))
-               )
-             LIMIT 1`,
-            [schoolId, ogPhone, ogPhone, ogEmail, ogEmail]
-          );
-          if (match && match.length > 0) {
-            existingGuardian = match[0];
-          }
-        }
-
-        if (existingGuardian) {
-          guardianId = existingGuardian.id;
-          const effectiveGuardianPhone =
-            ogPhone ||
-            (existingGuardian.phone && String(existingGuardian.phone).trim()
-              ? String(existingGuardian.phone).trim()
-              : null);
-          const existingHasPassword = Boolean(
-            existingGuardian.password && String(existingGuardian.password).trim()
-          );
-          const guardianHashedPassword =
-            !existingHasPassword && effectiveGuardianPhone
-              ? await bcrypt.hash(effectiveGuardianPhone, 10)
-              : null;
-
-          await connection.execute(
-            `UPDATE parent_master
-             SET first_name = COALESCE(?, first_name),
-                 last_name = COALESCE(?, last_name),
-                 phone = COALESCE(?, phone),
-                 email = COALESCE(?, email),
-                 occupation = COALESCE(?, occupation),
-                 relation = COALESCE(?, relation),
-                 password = COALESCE(NULLIF(TRIM(password), ''), ?)
-             WHERE id = ? AND school_id = ?`,
-            [ogFirst, ogLast, ogPhone, ogEmail, ogOcc, ogRel, guardianHashedPassword, guardianId, schoolId]
-          );
-        } else {
-          const guardianHashedPassword = ogPhone ? await bcrypt.hash(ogPhone, 10) : null;
-          const [gRes] = await connection.execute(
-            `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, password, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, ?, 1, NOW())`,
-            [
-              schoolId,
-              branchId,
-              ogFirst,
-              ogLast,
-              ogPhone,
-              ogEmail,
-              ogOcc,
-              ogRel,
-              guardianHashedPassword,
-            ]
-          );
-          guardianId = gRes.insertId;
-        }
-      }
+      guardianId = await syncRoleProfile({
+        parentType: 3,
+        relationLabel: cleanStr(ogInfo.relation) || 'Guardian',
+        firstName: ogFirst,
+        lastName: cleanStr(ogInfo.last_name),
+        phone: ogPhone,
+        email: ogEmail,
+        occupation: cleanStr(ogInfo.occupation),
+      });
     }
 
     if (!guardianId) {
       guardianId = fatherId || motherId || null;
     }
 
-    // 4. Link in student_to_parent
+    // 4. Link in student_to_parent (stores parent_info.id values)
     if (fatherId || motherId || guardianId) {
       await connection.execute(
         `INSERT INTO student_to_parent (school_id, branch_id, student_id, father_id, mother_id, guardian_id, status)
          VALUES (?, ?, ?, ?, ?, ?, 1)`,
-        [schoolId, branchId ? Number(branchId) : null, studentId, fatherId, motherId, guardianId]
+        [schoolId, normalizedBranchId, studentId, fatherId, motherId, guardianId]
       );
     }
   }
