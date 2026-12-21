@@ -6,6 +6,10 @@ const { testConnection } = require('./config/db.config');
 const studentCsvRoutes = require('./routes/studentCsv.routes');
 const userCsvRoutes = require('./routes/userCsv.routes');
 const teacherCsvRoutes = require('./routes/teacherCsv.routes');
+const {
+  adminAssignmentCsvRoutes,
+  teacherAssignmentCsvRoutes,
+} = require('./routes/assignmentCsv.routes');
 const ApiResponse = require('./utils/api.response');
 
 const app = express();
@@ -35,11 +39,15 @@ app.get('/api/health', async (req, res) => {
   });
 });
 
-// 3. Student, User & Teacher CSV/Excel Bulk Upload Routes
+// 3. Student, User, Teacher & Assignment CSV/Excel Bulk Upload Routes
 app.use('/api/v1/admin/students/excel', studentCsvRoutes);
 app.use('/api/v1/admin/students/csv', studentCsvRoutes);
 app.use('/api/v1/admin/users/csv', userCsvRoutes);
 app.use('/api/v1/admin/teachers/csv', teacherCsvRoutes);
+app.use('/api/v1/admin/academics/assignments/questions', adminAssignmentCsvRoutes);
+app.use('/api/v1/admin/assignments/csv', adminAssignmentCsvRoutes);
+app.use('/api/v1/teacher/academics/assignments/questions', teacherAssignmentCsvRoutes);
+app.use('/api/v1/teacher/assignments/csv', teacherAssignmentCsvRoutes);
 
 // 4. 404 & Global Error Handling
 app.use((req, res) => {
